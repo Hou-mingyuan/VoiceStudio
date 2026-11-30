@@ -17,16 +17,18 @@ from fastapi import Request, Depends, Query
 from fastapi import APIRouter, File, Form, UploadFile, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 
-from api.dependencies import require_admin
+from api.dependencies import consumer_generation, require_admin, require_consumer_reads_admin_writes
 from core.db import db_conn
 from core.config import PREVIEW_DIR
 from core.tasks import task_manager
 from core.logging_utils import log_safe
 from core.media_types import AUDIO_EXTS, MEDIA_EXTS, media_extension, media_upload_suffix, unsupported_media_detail
-from core.url_safety import UnsafeURLError, check_public_url, is_manifest_head, is_manifest_file
+from core.url_safety import UnsafeURLError, check_public_url, is_manifest_file, is_manifest_head
 from core.failure import InvalidMediaFileError
 from core import event_bus
-from schemas.requests import CleanupSegmentsRequest, DubIngestUrlRequest, ParseSubtitleTextRequest, TranscriptSyncRequest
+from schemas.requests import (
+    CleanupSegmentsRequest, DubAttachStemsRequest, DubIngestUrlRequest, ParseSubtitleTextRequest, TranscriptSyncRequest,
+)
 from services.srt_parser import CUE_SOURCE_FIELDS, CUE_SOURCE_ID, vouch_cue_source
 from services.dub_language import (
     DUB_SOURCE_LANG_CODES as _DUB_SOURCE_LANG_CODES,
@@ -66,6 +68,11 @@ router = APIRouter()
 logger = logging.getLogger("omnivoice.api")
 
 _MAX_COOKIE_EXPORT_BYTES = 1024 * 1024
+# Preview uploads are copied to disk in bounded chunks: the spooled upload file is
+# already on disk, so the only question is how much of it lands in RAM at once.
+_UPLOAD_COPY_CHUNK = 1024 * 1024
+# Enough to tell a playlist or concat manifest from real media (core/url_safety.py).
+_MANIFEST_HEAD_BYTES = 512
 
 
 def _cookie_transport_allowed(
@@ -300,14 +307,18 @@ def dub_parse_subtitle_text(req: ParseSubtitleTextRequest):
     }
 
 
-async def _read_subtitle_upload(file: UploadFile):
+async def _read_subtitle_upload(file: UploadFile, *, paired: bool = False):
     from services.text_upload import decode_text_upload
-    from services.srt_parser import parse_srt
+    from services.srt_parser import PairedSubtitleError, parse_srt
 
     raw = await file.read(_MAX_SUBTITLE_PASTE_CHARS + 1)
     if len(raw) > _MAX_SUBTITLE_PASTE_CHARS:
         raise HTTPException(status_code=413, detail="Subtitle file exceeds 2 MB.")
-    result = parse_srt(decode_text_upload(raw))
+    content = decode_text_upload(raw)
+    try:
+        result = parse_srt(content, paired=paired)
+    except PairedSubtitleError as exc:
+        raise HTTPException(422, {"code": "dub_paired_timing", "message": str(exc)}) from exc
     if not result.segments:
         raise HTTPException(status_code=400, detail="No valid subtitle cues found.")
     if max(seg["end"] for seg in result.segments) > _MAX_SUBTITLE_TIMELINE_S:
@@ -318,11 +329,93 @@ async def _read_subtitle_upload(file: UploadFile):
     return result
 
 
+async def _paired_subtitle_rows(source, translated):
+    target = await _read_subtitle_upload(translated, paired=True)
+    if (source.skipped_cues or target.skipped_cues or source.dropped_overlaps or target.dropped_overlaps or
+            len(source.segments) != len(target.segments)):
+        raise HTTPException(422, "Both subtitle files need one valid cue per line.")
+    rows = []
+    for original, translation in zip(source.segments, target.segments):
+        if min(original["end"], translation["end"]) <= max(original["start"], translation["start"]):
+            raise HTTPException(422, "Each translated cue must overlap its corresponding source cue.")
+        rows.append({**translation, "start": original["start"], "end": original["end"],
+                     "text_original": original["text"]})
+    return rows
+
+
+@router.post("/dub/import-paired-srt/{job_id}", dependencies=[Depends(require_admin)])
+async def dub_import_paired_srt(job_id: str, file: UploadFile = File(...),
+                                translated: UploadFile = File(...), target: str = Form(...)):
+    """Import corresponding source and translated cues against prepared media."""
+    from services.speaker_clone import (
+        MAX_REF_DURATION_S, MIN_SEGMENT_REF_DURATION_S, auto_profile_id, build_cast_sources,
+    )
+
+    _safe_lang_or_400(target)
+    job = _get_job(job_id)
+    directory = _safe_job_dir(job_id)
+    if not job or not directory or not os.path.isdir(directory):
+        raise HTTPException(404, "Prepared media not found.")
+    revision = segments_revision(job)
+    rows = await _paired_subtitle_rows(await _read_subtitle_upload(file, paired=True), translated)
+    audio = next((p for p in (job.get("vocals_path"), job.get("audio_path"))
+                  if p and os.path.isfile(p)), None)
+    if not audio:
+        raise HTTPException(409, "The original audio is unavailable.")
+
+    def prepare():
+        # Seek directly to each cue so long recordings need only one clip in memory.
+        run_dir = dub_pipeline.new_reference_run_dir(directory)
+        refs = {}
+        try:
+            with sf.SoundFile(audio) as source:
+                for row in rows:
+                    start = round(row["start"] * source.samplerate)
+                    end = round(row["end"] * source.samplerate)
+                    if end > len(source) + round(source.samplerate / 1000):
+                        raise HTTPException(422, "A subtitle cue extends beyond the original audio.")
+                    row["translations"] = {target: row["text"]}
+                    duration = round(row["end"] - row["start"], 3)  # Subtitle timestamps use milliseconds.
+                    if not MIN_SEGMENT_REF_DURATION_S <= duration <= MAX_REF_DURATION_S:
+                        continue
+                    source.seek(start)
+                    samples = source.read(end - start, dtype="float32", always_2d=True)
+                    key = str(row["id"])
+                    path = os.path.join(run_dir, f"seg_ref_{key}.wav")
+                    _safe_soundfile_write(path, samples.mean(axis=1), source.samplerate)
+                    refs[key] = {"ref_audio": path, "ref_text": row["text_original"], "duration": duration}
+                    row["profile_id"] = auto_profile_id(row["speaker_id"])
+            with dub_pipeline._dub_jobs_lock:
+                if _dub_jobs.get(job_id) is not job or segments_revision(job) != revision:
+                    raise HTTPException(409, "The source changed during subtitle import.")
+                candidate = dict(job)
+                replace_source_segments(candidate, rows)
+                candidate.update(segment_clones=refs, speaker_clones={},
+                                 cast_sources=build_cast_sources(rows, None, refs))
+                previous_run = candidate.pop("ref_run", None)
+                if refs:
+                    candidate["ref_run"] = os.path.basename(run_dir)
+                _save_job(job_id, candidate, strict=True)
+                job.update(candidate)
+                if not refs:
+                    job.pop("ref_run", None)
+            if previous_run:
+                previous_dir = os.path.join(os.path.dirname(run_dir), os.path.basename(previous_run))
+                dub_pipeline.discard_reference_run(previous_dir, job)
+        finally:
+            dub_pipeline.discard_reference_run(run_dir, job)
+
+    await asyncio.to_thread(prepare)
+    return {"segments": rows, "stats": {"imported": len(rows)}}
+
+
 @router.post("/dub/validate-srt", dependencies=[Depends(require_admin)])
-async def dub_validate_srt(file: UploadFile = File(...)):
+async def dub_validate_srt(file: UploadFile = File(...), translated: Optional[UploadFile] = None):
     """Validate a selected subtitle file without starting or changing a job."""
     try:
-        result = await _read_subtitle_upload(file)
+        result = await _read_subtitle_upload(file, paired=translated is not None)
+        if translated is not None:
+            await _paired_subtitle_rows(result, translated)
         return {"imported": len(result.segments)}
     finally:
         await file.close()
@@ -693,7 +786,9 @@ def dub_sync_transcript(job_id: str, req: TranscriptSyncRequest):
     return {"segments": len(rows)}
 
 
-@router.post("/dub/abort/{job_id}")
+@router.post("/dub/abort/{job_id}", dependencies=[Depends(require_consumer_reads_admin_writes)])
+# Paired phones cancel the dub jobs they start (mobile/contract/SPEC.md), like batch cancel.
+@consumer_generation
 def dub_abort(job_id: str):
     """Cancel in-flight upload/transcribe subprocesses for a job."""
     with _active_procs_lock:
@@ -809,14 +904,20 @@ async def preview_upload(video: UploadFile = File(...)):
     safe_name = f"{uuid.uuid4().hex[:12]}"
     vid_path = os.path.join(PREVIEW_DIR, f"{safe_name}{ext}")
     wav_path = os.path.join(PREVIEW_DIR, f"{safe_name}.wav")
-    payload = await video.read()
-    if is_manifest_head(payload[:512]):
-        # A playlist/manifest named like a video: ffmpeg would follow its URLs.
-        raise InvalidMediaFileError()
 
     def _write_and_extract() -> bool:
-        with open(vid_path, "wb") as f:
-            f.write(payload)
+        # Check the head before anything is written: a playlist named like a video
+        # must be refused without creating a destination file at all.
+        video.file.seek(0)
+        if is_manifest_head(video.file.read(_MANIFEST_HEAD_BYTES)):
+            # A playlist/manifest named like a video: ffmpeg would follow its URLs.
+            raise InvalidMediaFileError()
+        # Stream the spooled upload onto disk. `await video.read()` kept the whole
+        # body in RAM, so one long preview could get the backend OOM-killed; a
+        # size cap would break legitimate long videos, so copy in chunks instead.
+        video.file.seek(0)
+        with open(vid_path, "wb") as out:
+            shutil.copyfileobj(video.file, out, _UPLOAD_COPY_CHUNK)
         if ext in {".wav", ".mp3", ".m4a", ".aac"}:
             return False
         try:
@@ -931,8 +1032,12 @@ async def dub_upload(
     input_type: str = Form("video"),
     source_lang: Optional[str] = Form(None),
     separate_background: bool = Form(True),
+    external_stems: bool = Form(False),
 ):
     """Accept a media upload, write to disk, queue background prep task.
+
+    ``external_stems`` keeps the full-quality audio extract for an external
+    separator and skips Demucs. Attach the result before transcribing.
 
     `input_type` is "video" (default) or "audio". Audio-only jobs (#119) skip
     scene detection, thumbnailing, and the final video mux — the transcribe →
@@ -1064,6 +1169,7 @@ async def dub_upload(
             "input_type": input_type,
             "source_lang": source_lang_override,
             "separate_background": separate_background,
+            "external_stems": external_stems,
         },
         filename,
     )
@@ -1071,6 +1177,18 @@ async def dub_upload(
         status_code=202,
         content={"job_id": job_id, "task_id": task_id, "filename": filename},
     )
+
+
+@router.post("/dub/stems/{job_id}", dependencies=[Depends(require_admin)])
+async def dub_attach_stems(job_id: str, req: DubAttachStemsRequest):
+    """Register externally separated WAVs with a prepared dubbing job."""
+    try:
+        has_bg = await asyncio.to_thread(dub_pipeline.attach_external_stems, job_id, req.vocals, req.no_vocals)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Dub job not found") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"job_id": job_id, "has_bg": has_bg}
 
 
 @router.post("/dub/ingest-url")

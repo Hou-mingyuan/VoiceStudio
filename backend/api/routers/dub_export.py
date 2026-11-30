@@ -33,7 +33,8 @@ from services.ffmpeg_utils import (
     local_inputs_only,
     run_ffmpeg,
 )
-from services import video_encoder
+from services import dub_clip_takes, video_encoder
+from services.dub_pipeline import source_segments_revision
 from services.karaoke_ass import build_ass, scale_words
 from services.prosody_mirror import AnalysisBudgetExceeded, SegmentSpan, mirror_file
 from services.video_retime import (
@@ -46,6 +47,7 @@ from services.video_retime import (
 )
 
 from api.routers.dub_core import _get_job, _safe_lang_or_400
+from api.dependencies import require_consumer, require_consumer_reads_admin_writes
 from schemas.requests import ProsodyMirrorRequest
 from core.browser_guard import reject_cross_site_get
 from core.scrub import scrub_text
@@ -1164,7 +1166,9 @@ async def dub_download(
     # can still cut off the trailing frame; let ffmpeg keep both streams.
     # Otherwise keep the legacy `-shortest` so a slightly-overrunning track
     # doesn't extend the mux past the video.
-    if not stretch_entry and retime_decision is None:
+    if not stretch_entry and retime_decision is None and not _has_narration_audio(
+        t["info"] for t in tracks_to_process
+    ):
         cmd += ["-shortest"]
     cmd += [output_path, "-y"]
 
@@ -1485,7 +1489,7 @@ async def dub_preview_video(
         cmd += ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
         # `-shortest` would cut the retimed video at the (slightly different)
         # audio length and lose the trailing frame; only use it on the copy path.
-        if not stretch_entry and retime_decision is None:
+        if not stretch_entry and retime_decision is None and not _has_narration_audio([track_info]):
             cmd += ["-shortest"]
         cmd += [mux_path, "-y"]
 
@@ -1626,7 +1630,7 @@ async def dub_get_onsets(job_id: str):
     return payload
 
 
-@router.post("/dub/prosody-mirror/{job_id}")
+@router.post("/dub/prosody-mirror/{job_id}", dependencies=[Depends(require_consumer)])
 async def dub_prosody_mirror(job_id: str, req: ProsodyMirrorRequest):
     """Suggest delivery directions from how the source actor spoke each line.
 
@@ -1734,6 +1738,22 @@ def _existing_segment_artifact(job_id: str, candidate_ids: list) -> str | None:
     return None
 
 
+def _speech_order(job: dict, lang: str | None) -> list:
+    language = lang or job.get("language_code")
+    return (job.get("seg_order_by_lang") or {}).get(language) or job.get("seg_order") or []
+
+
+def _speech_segments(job: dict, lang: str | None) -> list:
+    language = lang or job.get("language_code")
+    script = (job.get("narration_scripts") or {}).get(language)
+    return script["blocks"] if script else _segments_for_lang(job, language)
+
+
+def _has_narration_audio(tracks) -> bool:
+    """True when one of the tracks this mux maps was rendered as narration."""
+    return any((track or {}).get("timing_strategy") == "narration" for track in tracks)
+
+
 @router.get("/dub/preview/{job_id}/{segment_index}", dependencies=[Depends(reject_cross_site_get)])
 async def dub_preview_segment(job_id: str, segment_index: int, lang: str = Query(None)):
     _job_dir_or_400(job_id)
@@ -1746,7 +1766,7 @@ async def dub_preview_segment(job_id: str, segment_index: int, lang: str = Query
     # before per-language (and before id-based, #185) naming. Each candidate
     # is realpath-normalised and containment-checked BEFORE any filesystem
     # access, and discovery returns only a non-symlink entry from that root.
-    order = job.get("seg_order") or []
+    order = _speech_order(job, lang)
     seg_id = order[segment_index] if 0 <= segment_index < len(order) else segment_index
     seg_path = _existing_segment_artifact(
         job_id, _seg_wav_candidates(job, lang, (seg_id, segment_index))
@@ -1759,7 +1779,7 @@ async def dub_preview_segment(job_id: str, segment_index: int, lang: str = Query
 # ── Second-pass ASR QC (Wave 3.3 / Spec 5) ───────────────────────────────────
 
 
-@router.post("/dub/qc/{job_id}")
+@router.post("/dub/qc/{job_id}", dependencies=[Depends(require_consumer_reads_admin_writes)])
 async def dub_qc_pass(job_id: str, lang: str = Query(None), drift_threshold: float = Query(0.5)):
     """Re-recognize the dubbed audio and flag lines whose recognized text
     drifts from the target text. Opt-in, never fatal: the dub is untouched —
@@ -1780,13 +1800,14 @@ async def dub_qc_pass(job_id: str, lang: str = Query(None), drift_threshold: flo
     if track_lang is None:
         raise HTTPException(status_code=400, detail="No dubbed audio track generated yet")
     wav_path = _dub_artifact(tracks[track_lang].get("path"), job_id, missing_detail="Dubbed audio file not found")
-    segments = job.get("segments") or []
+    script = (job.get("narration_scripts") or {}).get(track_lang)
+    segments = script["blocks"] if script else (job.get("segments") or [])
     if not segments:
         raise HTTPException(status_code=400, detail="Job has no segments")
     # Score the recognized audio against THAT track's text. `job["segments"]`
     # holds whichever language was generated last, so QC of an earlier track
     # compared its speech with another language and flagged every line (#2574).
-    scored_segments = _segments_for_lang(job, track_lang)
+    scored_segments = _speech_segments(job, track_lang)
     # Smart Fit and Stretch Video place each line at its fitted position, so
     # the recognized speech is timed on that track. Score each line in the
     # window it plays in (the cue timing the subtitle exports use); source
@@ -1848,7 +1869,7 @@ async def dub_qc_pass(job_id: str, lang: str = Query(None), drift_threshold: flo
         logger.exception("dub QC ASR pass failed")
         raise HTTPException(status_code=500, detail=f"QC transcription failed: {scrub_text(str(e))}")
 
-    seg_ids = job.get("seg_order") or [s.get("id", i) for i, s in enumerate(segments)]
+    seg_ids = _speech_order(job, track_lang) or [s.get("id", i) for i, s in enumerate(segments)]
     scored = dub_qc.score_dub(scored_segments, recognized, drift_threshold=drift_threshold, seg_ids=seg_ids)
 
     # Annotate each segment (non-destructive — content text untouched).
@@ -2420,24 +2441,78 @@ class _DubZipResponse(StreamingResponse):
                 shutil.rmtree(self._snapshot_dir, ignore_errors=True)
 
 
+def _clip_take_context(job_id: str, lang: str):
+    directory = _existing_job_dir_or_404(job_id)
+    _safe_lang_or_400(lang)
+    job = _get_job(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found")
+    return directory, source_segments_revision(job), lang
+
+
+@router.get("/dub/clip-takes/{job_id}/{lang}/{cue}", dependencies=[Depends(reject_cross_site_get), Depends(require_consumer)])
+def dub_clip_choices(job_id: str, lang: str, cue: str):
+    from services.dub_pipeline import _dub_jobs_lock
+
+    with _dub_jobs_lock:
+        return dub_clip_takes.choices(*_clip_take_context(job_id, lang), cue)
+
+
+class DubClipChoice(BaseModel):
+    revision: int
+    take: str | None
+
+
+@router.put("/dub/clip-takes/{job_id}/{lang}/{cue}", dependencies=[Depends(require_consumer_reads_admin_writes)])
+def dub_choose_clip(job_id: str, lang: str, cue: str, choice: DubClipChoice):
+    from services.dub_pipeline import _dub_jobs_lock
+
+    with _dub_jobs_lock:
+        ctx = _clip_take_context(job_id, lang)
+        if ctx[1] != choice.revision:
+            raise HTTPException(409, "The source subtitles have changed")
+        try:
+            dub_clip_takes.choose(*ctx, cue, choice.take)
+        except (FileNotFoundError, ValueError):
+            raise HTTPException(404, "Clip take not found")
+        return dub_clip_takes.choices(*ctx, cue)
+
+
+@router.get("/dub/clip-takes/{job_id}/{lang}/{cue}/{take}", dependencies=[Depends(reject_cross_site_get), Depends(require_consumer)],
+            response_class=FileResponse)
+def dub_clip_audio(job_id: str, lang: str, cue: str, take: str):
+    try:
+        path = dub_clip_takes.audio(*_clip_take_context(job_id, lang), cue, take)
+    except (FileNotFoundError, ValueError):
+        raise HTTPException(404, "Clip take not found")
+    return FileResponse(path, media_type="audio/wav")
+
+
 @router.get("/dub/export-segments/{job_id}", dependencies=[Depends(reject_cross_site_get)])
 async def dub_export_segments_zip(job_id: str, lang: str = Query(None)):
-    _job_dir_or_400(job_id)
+    directory = _job_dir_or_400(job_id)
     lang = _safe_lang_or_400(lang)
     job = _get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    segments = job.get("segments", [])
+    segments = _speech_segments(job, lang)
     if not segments:
         raise HTTPException(status_code=400, detail="No segments available")
 
     entries = []
-    order = job.get("seg_order") or []
+    selected_names = set()
+    revision = source_segments_revision(job)
+    language = lang or job.get("language_code") or ""
+    order = _speech_order(job, lang)
     for i, seg in enumerate(segments):
         seg_id = order[i] if i < len(order) else i
+        try:
+            selected = dub_clip_takes.selected_audio(directory, revision, language, seg_id)
+        except (FileNotFoundError, ValueError):
+            raise HTTPException(409, "A selected clip is unavailable; choose another take.")
         # Discovery returns only a non-symlink entry from the validated job root.
-        seg_path = _existing_segment_artifact(
+        seg_path = str(selected) if selected else _existing_segment_artifact(
             job_id, _seg_wav_candidates(job, lang, (seg_id, i))
         )
         if seg_path:
@@ -2446,10 +2521,12 @@ async def dub_export_segments_zip(job_id: str, lang: str = Query(None)):
             end_str = f"{seg['end']:.2f}"
             arc_name = f"{i+1:03d}_{start_str}-{end_str}_{speaker}.wav"
             entries.append((seg_path, arc_name))
+            if selected:
+                selected_names.add(arc_name)
 
     base_name = os.path.splitext(job.get('filename', 'video'))[0]
     safe_name = ''.join(c for c in base_name if c.isalnum() or c in '-_ ').strip() or 'segments'
-    snap_dir, entries = await run_in_threadpool(_snapshot_zip_entries, job_id, entries)
+    snap_dir, entries = await run_in_threadpool(_snapshot_zip_entries, job_id, entries, required=frozenset(selected_names))
     return _DubZipResponse(entries, f"segments_{safe_name}.zip", snap_dir)
 
 @router.get("/dub/download-mp3/{job_id}", dependencies=[Depends(reject_cross_site_get)])

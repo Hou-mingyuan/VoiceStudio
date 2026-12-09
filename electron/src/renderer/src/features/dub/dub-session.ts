@@ -22,6 +22,7 @@ import {
   updateTranslationRun,
   finishTranslationRun,
 } from './translation-activity';
+import { AGENT_CONTEXT, AGENT_CONTEXT_CHARS, agentBatches } from './agent-batches';
 import type { DubExportPreferences } from './dub-export';
 import { MAX_COOKIE_EXPORT_BYTES, _cookieTransportAllowed } from '@shared/utils/cookieExport';
 import { projectSession, type DubProject } from '../projects/project-format';
@@ -165,6 +166,10 @@ export interface AsrModelMissing {
   missing_repo_id?: string;
   recommended?: { repo_id: string; label?: string; size_gb?: number };
 }
+/** The opened project: its job, and which open of it (`openDubProject` bumps the draft id). */
+export const dubProjectKey = (session: Pick<DubSession, 'jobId' | 'playbackDraftId'>) =>
+  `${session.jobId || ''}:${session.playbackDraftId ?? ''}`;
+
 export interface DubSession {
   narrationWanted?: boolean;
   playbackDraftId?: number;
@@ -220,7 +225,14 @@ export interface DubSession {
   recovery: 'preparing' | 'generating' | 'transcribing' | null;
   target: string;
   multiTargets?: Array<{ lang: string; code: string }>;
-  batchProgress?: { current: number; total: number; language: string };
+  batchProgress?: {
+    current: number;
+    total: number;
+    language: string;
+    languages?: string[];
+    /** Languages of this run that failed or could not be produced. */
+    skipped?: string[];
+  };
   quality: 'fast' | 'autofit' | 'cinematic' | 'agent';
   agentCli?: RepairAgentId;
   agentPass?: {
@@ -518,13 +530,22 @@ export const setDubTranslationOptions = (
   if (['idle', 'editing', 'done'].includes(dubSession.state.phase) && !dubSession.state.recovery)
     patch(value);
 };
-function segmentsForDubTarget(segments: DubSegment[], code: string | undefined, switched: boolean, previousCode?: string) {
+function segmentsForDubTarget(
+  segments: DubSegment[],
+  code: string | undefined,
+  switched: boolean,
+  previousCode?: string,
+) {
   if (!code && !switched) return segments;
   return segments.map((segment) => {
     const scoped = switched ? withoutActiveQc(segment) : segment;
     if (switched) {
       // Legacy sessions kept one top-level QC mark; keep it with its language.
-      if (previousCode && !segment.qcByLang?.[previousCode] && Object.keys(QC_MARK_FIELDS(segment)).length)
+      if (
+        previousCode &&
+        !segment.qcByLang?.[previousCode] &&
+        Object.keys(QC_MARK_FIELDS(segment)).length
+      )
         scoped.qcByLang = { ...segment.qcByLang, [previousCode]: QC_MARK_FIELDS(segment) };
       if (!scoped.translate_errors && scoped.translate_error && previousCode)
         scoped.translate_errors = { [previousCode]: scoped.translate_error };
@@ -535,7 +556,8 @@ function segmentsForDubTarget(segments: DubSegment[], code: string | undefined, 
       scoped.qc_flagged = mark.qc_flagged === true;
       if (typeof mark.qc_recognized === 'string') scoped.qc_recognized = mark.qc_recognized;
       if (Number.isFinite(mark.qc_drift)) scoped.qc_drift = mark.qc_drift;
-      if (Number.isFinite(mark.qc_measured_start)) scoped.qc_measured_start = mark.qc_measured_start;
+      if (Number.isFinite(mark.qc_measured_start))
+        scoped.qc_measured_start = mark.qc_measured_start;
       if (Number.isFinite(mark.qc_measured_end)) scoped.qc_measured_end = mark.qc_measured_end;
     }
     if (!code) return scoped;
@@ -561,7 +583,12 @@ export const setDubTarget = (target: string, code?: string) => {
   return dubSession.setState((current) => ({
     ...current,
     target,
-    segments: segmentsForDubTarget(current.segments, code, target !== current.target, translationTargetCode(current.target)),
+    segments: segmentsForDubTarget(
+      current.segments,
+      code,
+      target !== current.target,
+      translationTargetCode(current.target),
+    ),
   }));
 };
 export const setDubMultiTargets = (multiTargets: Array<{ lang: string; code: string }>) => {
@@ -620,25 +647,42 @@ const restoreCueEdit = (snapshot: CueEditSnapshot) => {
   const { target, segments } = dubSession.state;
   const language = translationTargetCode(target);
   const currentById = new Map(segments.map((segment) => [segment.id, segment]));
-  const sharedInputs = [...QC_INVALIDATING_FIELDS].filter((field) => field !== 'text') as Array<keyof DubSegment>;
-  const restored = snapshot.target === target
-    ? snapshot.segments
-    : segmentsForDubTarget(snapshot.segments, language, true, translationTargetCode(snapshot.target));
-  patch({ segments: restored.map((segment) => {
-    const current = currentById.get(segment.id);
-    const next = invalidateQc(segment);
-    if (!current?.qcByLang || sharedInputs.some((field) => current[field] !== segment[field])) return next;
-    const retained = Object.fromEntries(Object.entries(current.qcByLang).filter(([code]) => {
-      const currentText = current.translations?.[code] ?? (code === language ? current.text : current.text_original);
-      const restoredText = segment.translations?.[code] ?? (code === language ? segment.text : segment.text_original);
-      return currentText === restoredText;
-    }));
-    return {
-      ...next,
-      ...(language ? retained[language] : undefined),
-      qcByLang: Object.keys(retained).length ? retained : undefined,
-    };
-  }) });
+  const sharedInputs = [...QC_INVALIDATING_FIELDS].filter((field) => field !== 'text') as Array<
+    keyof DubSegment
+  >;
+  const restored =
+    snapshot.target === target
+      ? snapshot.segments
+      : segmentsForDubTarget(
+          snapshot.segments,
+          language,
+          true,
+          translationTargetCode(snapshot.target),
+        );
+  patch({
+    segments: restored.map((segment) => {
+      const current = currentById.get(segment.id);
+      const next = invalidateQc(segment);
+      if (!current?.qcByLang || sharedInputs.some((field) => current[field] !== segment[field]))
+        return next;
+      const retained = Object.fromEntries(
+        Object.entries(current.qcByLang).filter(([code]) => {
+          const currentText =
+            current.translations?.[code] ??
+            (code === language ? current.text : current.text_original);
+          const restoredText =
+            segment.translations?.[code] ??
+            (code === language ? segment.text : segment.text_original);
+          return currentText === restoredText;
+        }),
+      );
+      return {
+        ...next,
+        ...(language ? retained[language] : undefined),
+        qcByLang: Object.keys(retained).length ? retained : undefined,
+      };
+    }),
+  });
 };
 const publishEditHistory = () =>
   editHistory.setState(() => ({
@@ -722,16 +766,18 @@ const patch = (value: Partial<DubSession>) =>
     ...value,
     // An imported cue whose text no longer matches is dropped for good, so
     // no writer can revive it by landing on equal text later (#2295).
-    ...(value.segments ? {
-      segments: settleCueSources(value.segments).map((segment) => {
-        const languages = segment.silentTranslationLanguages;
-        if (!languages) return segment;
-        const silent = languages.filter((language) => segment.translations?.[language] === '');
-        return silent.length === languages.length
-          ? segment
-          : { ...segment, silentTranslationLanguages: silent.length ? silent : undefined };
-      }),
-    } : {}),
+    ...(value.segments
+      ? {
+          segments: settleCueSources(value.segments).map((segment) => {
+            const languages = segment.silentTranslationLanguages;
+            if (!languages) return segment;
+            const silent = languages.filter((language) => segment.translations?.[language] === '');
+            return silent.length === languages.length
+              ? segment
+              : { ...segment, silentTranslationLanguages: silent.length ? silent : undefined };
+          }),
+        }
+      : {}),
   }));
 const QC_INVALIDATING_FIELDS = new Set([
   'text',
@@ -746,8 +792,15 @@ const QC_INVALIDATING_FIELDS = new Set([
 ]);
 const QC_MARK_FIELDS = (segment: DubSegment): DubQcMark => {
   const { qc_drift, qc_flagged, qc_recognized, qc_measured_start, qc_measured_end } = segment;
-  const mark: DubQcMark = { qc_drift, qc_flagged, qc_recognized, qc_measured_start, qc_measured_end };
-  for (const key of Object.keys(mark) as (keyof DubQcMark)[]) if (mark[key] === undefined) delete mark[key];
+  const mark: DubQcMark = {
+    qc_drift,
+    qc_flagged,
+    qc_recognized,
+    qc_measured_start,
+    qc_measured_end,
+  };
+  for (const key of Object.keys(mark) as (keyof DubQcMark)[])
+    if (mark[key] === undefined) delete mark[key];
   return mark;
 };
 const withoutActiveQc = (segment: DubSegment): DubSegment => {
@@ -759,7 +812,11 @@ const withoutActiveQc = (segment: DubSegment): DubSegment => {
   delete next.qc_measured_end;
   return next;
 };
-const invalidateQc = (segment: DubSegment, language?: string, activeLanguage?: string): DubSegment => {
+const invalidateQc = (
+  segment: DubSegment,
+  language?: string,
+  activeLanguage?: string,
+): DubSegment => {
   const next = !language || language === activeLanguage ? withoutActiveQc(segment) : { ...segment };
   if (!language) delete next.qcByLang;
   else if (next.qcByLang && Object.hasOwn(next.qcByLang, language)) {
@@ -768,10 +825,19 @@ const invalidateQc = (segment: DubSegment, language?: string, activeLanguage?: s
   }
   return next;
 };
-const patchSegment = (segment: DubSegment, value: Partial<DubSegment>, translationLanguage?: string) => {
+const patchSegment = (
+  segment: DubSegment,
+  value: Partial<DubSegment>,
+  translationLanguage?: string,
+) => {
   const fields = Object.keys(value);
   // Any text write (edit, paste) replaces the import's words, even when equal.
-  const base = 'text' in value ? withoutCueSource(segment) : segment;
+  // One that only adds or removes edge space leaves the words, and their cue.
+  const edgeSpaceOnly =
+    typeof value.text === 'string' &&
+    value.text !== segment.text &&
+    value.text.trim() === segment.text.trim();
+  const base = 'text' in value && !edgeSpaceOnly ? withoutCueSource(segment) : segment;
   const qcFields = fields.filter((field) => QC_INVALIDATING_FIELDS.has(field));
   const qcLanguage = qcFields.every((field) => field === 'text') ? translationLanguage : undefined;
   const activeLanguage = qcLanguage ? translationTargetCode(dubSession.state.target) : undefined;
@@ -840,10 +906,14 @@ function editingDubTranslation(session: DubSession, code?: string): boolean {
     session.subtitleTargetLang || dubSourceLanguage(session.sourceLanguage, session.sourceLang)
   )?.toLowerCase();
   // A fresh transcript shows editable source text even with a default target selected.
-  return code !== source && (
-    session.tracks.includes(code) || session.segments.some((item) =>
-      Object.keys(item.translations ?? {}).length > 0 || Boolean(getDubTranslationError(item, code)),
-    )
+  return (
+    code !== source &&
+    (session.tracks.includes(code) ||
+      session.segments.some(
+        (item) =>
+          Object.keys(item.translations ?? {}).length > 0 ||
+          Boolean(getDubTranslationError(item, code)),
+      ))
   );
 }
 
@@ -857,7 +927,8 @@ function dubCueTextPatch(cue: DubSegment, text: string, code?: string, translati
       text,
       translations: { ...cue.translations, [code]: text },
       silentTranslationLanguages: silent.size ? [...silent] : undefined,
-      agent_generated_lang: cue.agent_generated_lang === code ? undefined : cue.agent_generated_lang,
+      agent_generated_lang:
+        cue.agent_generated_lang === code ? undefined : cue.agent_generated_lang,
       agent_generated_langs: agentLanguages?.length ? agentLanguages : undefined,
     };
   }
@@ -906,6 +977,56 @@ export function editDubSegments(ids: ReadonlySet<string>, value: Partial<DubSegm
   )
     return;
   commitSegmentEdit(next);
+}
+
+/**
+ * Folds one detected speaker into another, for a voice the detection split in
+ * two. The moved lines take the other speaker's voice; only lines whose voice
+ * changed lose their takes.
+ */
+export function mergeDubSpeakers(from: string, into: string) {
+  if (!from || !into || from === into) return;
+  const current = dubSession.state.segments;
+  // The kept speaker's voice, Default ('') included: merged lines take it, so
+  // one speaker never speaks in two voices. Unknown only if it has no lines.
+  const voiceOf = (items: { speaker_id?: string; profile_id?: string }[] | undefined) =>
+    items?.find((item) => item.speaker_id === into);
+  const target =
+    voiceOf(current) ?? current.map((segment) => voiceOf(segment.merge_parts)).find(Boolean);
+  const voice = target ? target.profile_id || '' : undefined;
+  let changed = false;
+  // A merged line keeps who said which part, in its edited and original
+  // parts alike; both move to the kept speaker and take its voice, so a later
+  // split or edit never brings the removed speaker back.
+  const moveParts = (parts: SegmentPart[] | undefined) =>
+    parts?.some((part) => part.speaker_id === from)
+      ? parts.map((part) =>
+          part.speaker_id === from
+            ? { ...part, speaker_id: into, ...(voice !== undefined ? { profile_id: voice } : {}) }
+            : part,
+        )
+      : parts;
+  const next = current.map((segment) => {
+    const parts = moveParts(segment.merge_parts);
+    const originalParts = moveParts(segment.merge_parts_original);
+    const moves = segment.speaker_id === from;
+    if (!moves && parts === segment.merge_parts && originalParts === segment.merge_parts_original)
+      return segment;
+    changed = true;
+    const moved: DubSegment = {
+      ...segment,
+      merge_parts: parts,
+      merge_parts_original: originalParts,
+    };
+    if (!moves) return moved;
+    moved.speaker_id = into;
+    if (voice === undefined || voice === (segment.profile_id || '')) return moved;
+    const recast = invalidateQc({ ...moved, profile_id: voice });
+    delete recast.sync_ratio;
+    delete recast.fit_status;
+    return recast;
+  });
+  if (changed) commitSegmentEdit(next);
 }
 
 export function assignDubSpeakerProfile(speakerId: string, profileId: string) {
@@ -1935,6 +2056,13 @@ export async function ingestDubUrl(value: string, cookieFile?: File, fetchSubs =
   });
 }
 
+/** Lines a failed agent translation had finished, kept so Retry does not redo them.
+ * Keyed by request, so a later language of the same run leaves a failed one's lines alone. */
+const agentResume = new Map<
+  string,
+  { jobId: string; texts: Map<string, { source: string; seconds: number; text: string }> }
+>();
+
 async function runLocalTranslationAgent(
   request: DubAgentTranslationRequest,
   signal: AbortSignal,
@@ -1947,32 +2075,128 @@ async function runLocalTranslationAgent(
     stop();
     throw new DOMException('Cancelled', 'AbortError');
   }
+  const jobId = dubSession.state.jobId || '';
+  const total = request.segments.length;
+  const texts = new Map<string, string>();
+  // Anything that changes what the agent is asked makes the earlier lines stale.
+  const resumeKey =
+    request.purpose === 'translate'
+      ? JSON.stringify([
+          jobId,
+          request.agent,
+          request.sourceLanguage,
+          request.targetLanguage,
+          request.dialect,
+          request.translationInstructions,
+          request.glossary,
+        ])
+      : null;
+  const kept = resumeKey ? agentResume.get(resumeKey)?.texts : null;
+  if (resumeKey) agentResume.delete(resumeKey);
+  // Batches finish in order, so what was kept is the start of the script.
+  let from = 0;
+  while (kept && from < total) {
+    const segment = request.segments[from];
+    const row = kept.get(segment.id);
+    // The agent wrote each line for its slot, so a resized line is asked again.
+    if (!row || row.source !== segment.sourceText || row.seconds !== segment.end - segment.start)
+      break;
+    texts.set(segment.id, row.text);
+    from += 1;
+  }
+  // A full set means the failure came after the agent: ask again from the start.
+  if (from === total) {
+    texts.clear();
+    from = 0;
+  }
+  const rows = () =>
+    request.segments.map((segment) => ({
+      id: segment.id,
+      source: segment.sourceText,
+      text: texts.get(segment.id),
+    }));
   const id = startTranslationRun({
-    jobId: dubSession.state.jobId || '',
+    jobId,
     agent: request.agent,
     target: request.targetLanguage,
     purpose: request.purpose,
     retry,
-    rows: request.segments.map((segment) => ({ id: segment.id, source: segment.sourceText })),
+    rows: rows(),
+    ...(from ? { resumed: from } : {}),
   });
   const unsubscribe = bridge.onTranslationEvent?.((event) => {
     if (event.requestId === id) appendTranslationLog(id, event.text);
   });
   signal.addEventListener('abort', stop, { once: true });
   try {
-    const result = await bridge.translate({ ...request, requestId: id });
-    if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
-    const texts = new Map(result.translations.map((row) => [row.id, row.text]));
-    updateTranslationRun(id, {
-      rows: request.segments.map((segment) => ({
-        id: segment.id,
-        source: segment.sourceText,
-        text: texts.get(segment.id),
-      })),
-    });
+    // One call per batch: each answer is lines really done, which is the only
+    // honest progress an agent CLI can give.
+    const batches = agentBatches(request.segments.slice(from));
+    for (const batch of batches) {
+      if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+      const to = from + batch.length;
+      updateTranslationRun(id, { active: { from, to } });
+      if (batches.length > 1) appendTranslationLog(id, `[${from + 1}–${to} / ${total}]` + '\n');
+      // A rewrite for timing stands on its own line; a translation reads on from the last.
+      const context =
+        request.purpose === 'translate'
+          ? request.segments.slice(Math.max(0, from - AGENT_CONTEXT), from).map((segment) => ({
+              sourceText: segment.sourceText.slice(0, AGENT_CONTEXT_CHARS),
+              text: (texts.get(segment.id) || '').slice(0, AGENT_CONTEXT_CHARS),
+            }))
+          : [];
+      const result = await bridge.translate({
+        ...request,
+        segments: batch,
+        ...(context.length ? { context } : {}),
+        requestId: id,
+      });
+      if (signal.aborted) throw new DOMException('Cancelled', 'AbortError');
+      for (const row of result.translations) texts.set(row.id, row.text);
+      from = to;
+      updateTranslationRun(id, { active: undefined, rows: rows() });
+      // The Dubbing footer reads the same count when the dock is not on screen.
+      if (request.purpose === 'translate')
+        patch({
+          event: {
+            type: 'progress',
+            current: Math.min(from, total - 1),
+            total,
+            percent: (from / total) * 100,
+            text: result.translations.at(-1)?.text,
+          },
+        });
+    }
     finishTranslationRun(id, 'complete');
-    return result;
+    return {
+      agent: request.agent,
+      translations: request.segments.map((segment) => ({
+        id: segment.id,
+        text: texts.get(segment.id)!,
+      })),
+    };
   } catch (error) {
+    // A cancel is the user asking for a fresh attempt; a failure is not.
+    if (resumeKey && texts.size && !signal.aborted) {
+      // Only the open project can be retried, so another job's lines are dead weight.
+      for (const [key, entry] of agentResume) if (entry.jobId !== jobId) agentResume.delete(key);
+      agentResume.set(resumeKey, {
+        jobId,
+        texts: new Map(
+          request.segments.flatMap((segment) => {
+            const text = texts.get(segment.id);
+            return text === undefined
+              ? []
+              : [
+                  [
+                    segment.id,
+                    { source: segment.sourceText, seconds: segment.end - segment.start, text },
+                  ] as const,
+                ];
+          }),
+        ),
+      });
+    }
     finishTranslationRun(
       id,
       signal.aborted ? 'cancelled' : 'failed',
@@ -2072,21 +2296,24 @@ export async function translateDub(
   const requestedSegments = options.forGeneration
     ? snapshot.segments.filter((segment) => {
         const source = segment.text_original ?? segment.text;
-        const silent = segment.translations?.[target] === '' &&
+        const silent =
+          segment.translations?.[target] === '' &&
           segment.silentTranslationLanguages?.includes(target) &&
           !segment.translate_errors?.[target];
-        return source.trim() && !silent && (
-          (snapshot.quality === 'agent' && !snapshot.agentCli) ||
-          !hasCompleteTranslation([segment], target)
+        return (
+          source.trim() &&
+          !silent &&
+          ((snapshot.quality === 'agent' && !snapshot.agentCli) ||
+            !hasCompleteTranslation([segment], target))
         );
       })
     : options.retryFailed
-    ? snapshot.segments.filter(
-        (segment) =>
-          segment.translate_errors?.[target] ||
-          (!segment.translate_errors && segment.translate_error),
-      )
-    : snapshot.segments;
+      ? snapshot.segments.filter(
+          (segment) =>
+            segment.translate_errors?.[target] ||
+            (!segment.translate_errors && segment.translate_error),
+        )
+      : snapshot.segments;
   if (!requestedSegments.length) return false;
   const finishActivity = beginAppActivity('translation');
   let agentFallback = false;
@@ -2245,7 +2472,11 @@ export async function translateDub(
               ...segment.translations,
               ...(row.error ? {} : { [target]: translatedText }),
             },
-            translate_error: updateActive ? row.error : editedLanguage ? translateErrors[editedLanguage] : undefined,
+            translate_error: updateActive
+              ? row.error
+              : editedLanguage
+                ? translateErrors[editedLanguage]
+                : undefined,
             translate_errors: Object.keys(translateErrors).length ? translateErrors : undefined,
             agent_generated_langs: agentLanguages.size ? [...agentLanguages] : undefined,
           };
@@ -2669,7 +2900,10 @@ function dubBatchTarget({ lang, code }: { lang: string; code: string }) {
   if (dubSession.state.narration?.enabled && dubSession.state.target !== lang)
     setDubNarrationEnabled(false);
   const { segments, target } = dubSession.state;
-  return { target: lang, segments: segmentsForDubTarget(segments, code, target !== lang, translationTargetCode(target)) };
+  return {
+    target: lang,
+    segments: segmentsForDubTarget(segments, code, target !== lang, translationTargetCode(target)),
+  };
 }
 
 export async function generateDubBatch(
@@ -2691,12 +2925,15 @@ export async function generateDubBatch(
         current: index + 1,
         total: unique.length,
         language: target.lang,
+        languages: unique.map((item) => item.lang),
+        skipped: [...skipped],
       },
     });
     let translated =
       (dubSession.state.quality !== 'agent' || Boolean(dubSession.state.agentCli)) &&
       hasCompleteTranslation(dubSession.state.segments, target.code);
-    if (!translated && provider) translated = await translateDub(target.code, provider, { forGeneration: true });
+    if (!translated && provider)
+      translated = await translateDub(target.code, provider, { forGeneration: true });
     if (!translated) {
       if (runId === batchRunId) skipped.push(target.lang);
       continue;
@@ -2734,6 +2971,8 @@ export async function translateDubBatch(
         current: index + 1,
         total: unique.length,
         language: target.lang,
+        languages: unique.map((item) => item.lang),
+        skipped: [...skipped],
       },
     });
     if (!(await translateDub(target.code, provider)) && runId === batchRunId)
@@ -2767,7 +3006,13 @@ export async function translateDubBatchWithAgent(
     if (runId !== batchRunId || dubSession.state.recovery) break;
     patch({
       ...dubBatchTarget(target),
-      batchProgress: { current: index + 1, total: unique.length, language: target.lang },
+      batchProgress: {
+        current: index + 1,
+        total: unique.length,
+        language: target.lang,
+        languages: unique.map((item) => item.lang),
+        skipped: [...skipped],
+      },
     });
     if (!(await translateDubWithAgent(target.code, agent, target.lang)) && runId === batchRunId)
       skipped.push(target.lang);
@@ -2793,6 +3038,10 @@ export async function cancelDub() {
         ? phase
         : null);
   if (!controller && !recovery && !batchProgress) return;
+  // Stopping a live transcription keeps the prepared media: the job stays
+  // offered for Retry (or Discard) instead of falling back to an empty editor
+  // with no way to transcribe it again.
+  const keepRetry = Boolean(controller) && phase === 'transcribing' && Boolean(jobId);
   batchRunId += 1;
   patch({ batchProgress: undefined });
   cancelling = true;
@@ -2822,7 +3071,7 @@ export async function cancelDub() {
           (result.reason instanceof ApiError && result.reason.status === 404),
       )
     )
-      patch({ recovery: null, taskId: null });
+      patch({ recovery: keepRetry ? 'transcribing' : null, taskId: null });
     else patch({ recovery, error: DUB_STOP_FAILED });
   } finally {
     cancelling = false;
@@ -2831,7 +3080,13 @@ export async function cancelDub() {
 }
 
 export function dismissDubError(): void {
-  patch({ error: null, failure: null, asrModelMissing: null, lastGenerationError: undefined, failedPhase: undefined });
+  patch({
+    error: null,
+    failure: null,
+    asrModelMissing: null,
+    lastGenerationError: undefined,
+    failedPhase: undefined,
+  });
 }
 
 /** Leave an unreachable recovered task locally so a new source can be started. */
@@ -2920,6 +3175,39 @@ export async function removeDubSource(): Promise<boolean> {
     if (dubSession.state.recovery) return false;
   }
   return resetDubSession();
+}
+
+/**
+ * Transcribe the loaded job's prepared media: a project whose transcription was
+ * cancelled or never finished continues from its prepared source, without
+ * uploading or preparing it again.
+ */
+export async function transcribeDub() {
+  const { jobId } = dubSession.state;
+  if (!jobId || !canTranscribeDub(dubSession.state, cancelling) || controller) return;
+  await run('transcribing', (signal, observeRequest) =>
+    transcribeJob(jobId, signal, observeRequest),
+  );
+}
+
+/** Whether the loaded source is prepared, has no transcript and nothing is settling. */
+export function canTranscribeDub(
+  state: Pick<
+    DubSession,
+    'jobId' | 'segments' | 'skipTranscription' | 'recovery' | 'duration' | 'failedPhase'
+  >,
+  stopping: boolean,
+) {
+  return Boolean(
+    state.jobId &&
+    !state.segments.length &&
+    !state.skipTranscription &&
+    !state.recovery &&
+    (state.duration ?? 0) > 0 &&
+    state.failedPhase !== 'preparing' &&
+    // A stop still being confirmed settles into the recovery banner instead.
+    !stopping,
+  );
 }
 
 export async function resumeDub() {

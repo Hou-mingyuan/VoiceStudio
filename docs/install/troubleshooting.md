@@ -82,7 +82,9 @@ The runtime folder is on a drive mounted with `noexec`. Choose a folder on anoth
 
 ### `RUNTIME_DOWNLOAD_STALLED`
 
-A runtime download received no data for a long time. The multi-connection pre-download of large wheels gives up after 60 seconds without a byte and leaves the rest to uv, which then downloads them (and shows the stall below if it also gets no data). Setup stops a download that gets no data for 2 minutes, and repeats the install up to twice by itself after a stall or a temporary server error (such as 504 Gateway Timeout) before it shows this. Retry keeps finished packages and resumes large multi-connection downloads, but other partial downloads start again. Try another network, turn off your VPN or choose another download region.
+A runtime download received no data for a long time. The multi-connection pre-download of large wheels moves to the other PyPI source (the regional mirror or files.pythonhosted.org, when the download region allows one) if a wheel arrives at under 50 KB/s for 60 seconds, and gives up and leaves the rest to uv when the last source is that slow too or sends nothing for 60 seconds; which then downloads them (and shows the stall below if it also gets no data). Setup stops a download that gets no data for 2 minutes, and repeats the install up to twice by itself after a stall or a temporary server error (such as 504 Gateway Timeout) before it shows this. Retry keeps finished packages and resumes large multi-connection downloads, but other partial downloads start again. Try another network, turn off your VPN or choose another download region.
+
+Engine installs from Model Catalogue have the same guard: when a package download makes no progress (under 50 KB/s and no new output) for 2 minutes, the install stops it and tries once more — from PyPI if you set a mirror with `UV_INDEX_URL` or `UV_DEFAULT_INDEX` (the retry also drops that mirror from `UV_INDEX`, `UV_EXTRA_INDEX_URL` and `UV_FIND_LINKS`), otherwise from the same source over new connections. If that stalls too, the install fails with an error naming the package and the hosts it was downloading from. Packages that finished downloading are kept for the next attempt. Only the install's own downloads count as progress, so another engine installing at the same time cannot hide a stall; a download whose progress the install cannot see is left to the step's one-hour limit instead of being stopped.
 
 Cancel and Restart on CPU interrupt the automatic retry countdown immediately;
 finished downloads remain cached. Runtime probes also drain verbose diagnostic
@@ -132,7 +134,7 @@ This source checkout's `.venv` is missing or incomplete. Run `bun run setup:api`
 
 ### `BROKEN_VENV`
 
-The managed Python environment is damaged and automatic repair did not fix it. Use **Clean & Retry** under **More fixes** on the setup screen.
+The managed Python environment is damaged and the automatic repair this launch ran did not fix it. The engine log (and the log under **More fixes**) has a line `The Python environment in <folder> is not usable: <reason>` naming what failed: a missing or unreadable interpreter, an unfinished earlier install, a build for another version, or the import that failed. Press **Retry** to run the repair again; if it keeps failing, use **Clean & Retry** under **More fixes**. Cancelling setup is not a failure: the screen offers **Resume** and VoiceStudio does not restart the download by itself.
 
 ### `NATIVE_ACCESS_VIOLATION`
 
@@ -1045,6 +1047,15 @@ writes. When the loop does stall, the backend log names the blocking call
   segments in. **Give the abandoned job time to drain (or restart the backend)
   before retrying.** The message now says so.
 
+On a compiled model (`torch.compile` with CUDA graphs, or FlashInfer) every
+generation runs on one dedicated model thread, so the abandoned job keeps that
+thread until it ends. Generations that start meanwhile now stop at once with
+"An earlier generation ran past its time limit…" instead of each waiting out
+its own budget and being reported as "waiting on an internal lock"; the model
+is usable again as soon as the abandoned job finishes. Time a generation spends
+waiting for that thread behind a healthy render is not counted against its
+budget ([#4705](https://github.com/debpalash/VoiceStudio/issues/4705)).
+
 The generation budget also **scales with the length of the text** (the floor is
 `OMNIVOICE_GENERATE_TIMEOUT_S`, plus 1 second per 40 characters past the first
 1200), and every path uses it — the streaming preview the UI tries first, batch
@@ -1174,7 +1185,7 @@ mounts it as the `omnivoice_data` volume).
 
 ### Google Colab: the UI loads but every action fails with 403
 
-The [Colab notebook](../../notebooks/OmniVoice_Studio_Colab.ipynb) opens the UI
+The [Colab notebook](../../examples/notebooks/OmniVoice_Studio_Colab.ipynb) opens the UI
 through Colab's port proxy, on a per-session
 `https://<id>-3900-colab.googleusercontent.com` address. The backend refuses
 browser API calls from host names and origins it does not know (DNS-rebinding
@@ -1417,9 +1428,10 @@ A file uv itself was still downloading starts again from zero.
 The next attempt deletes the unfinished parts a cancelled attempt left behind,
 so repeated retries do not fill the disk.
 
-**Resume after an interrupted setup** keeps the existing Python environment and
-installs only what is missing, from the same `.uv-cache`; it never evicts wheels
-that already finished downloading. A runtime whose setup finished is never shown
+**Resume after an interrupted setup** is offered after Cancel or after reopening
+the app. It keeps the existing Python environment and installs only what is
+missing, from the same `.uv-cache`; it never evicts wheels that already finished
+downloading. A runtime whose setup finished is never shown
 as interrupted, even if an old setup marker was left behind in
 `runtime\project`: VoiceStudio sees that setup completed after it and opens
 normally.
@@ -1791,7 +1803,7 @@ reconnecting automatically; the workspace stays usable.
   ran out of time is treated as inconclusive instead of sending an intact
   runtime back to the setup screen. The first start after an install is the
   slowest because antivirus scans every new file; later starts are much faster.
-- **Installed app, Python environment deleted** (antivirus, disk cleanup, interrupted update): VoiceStudio rebuilds it by itself on the next launch with the normal setup progress screen, once per launch. If that repair fails the setup screen says so; check the engine log and press Retry. Your voices and projects are never touched.
+- **Installed app, Python environment deleted** (antivirus, disk cleanup, interrupted update): VoiceStudio rebuilds it by itself on the next launch with the normal setup progress screen, once per launch, and logs why the old environment could not be used. If you press Cancel on that screen, it stops and offers **Resume** instead of starting again by itself. If that repair fails the setup screen says so; check the engine log and press Retry. Your voices and projects are never touched.
 - **`The Python environment in <folder> is missing`** or **`… is incomplete:
   <reason>`** (running from a source checkout, e.g. `bun run dev`; an installed app never shows this message and repairs its own runtime from the setup screen) — run `bun run setup:api` in the
   repository, let it finish, then press **Retry** (the message names the folder to open the terminal in; it is never taken from the terminal's working directory, so running from `C:\Windows\System32` does not matter). A folder without `pyproject.toml` is not a source checkout: install from the release installer instead. *Missing* means no `.venv` exists yet.
@@ -1888,6 +1900,8 @@ Windows or another program refused access to the port, often a reserved range
 `OMNIVOICE_PORT` to a different free port.
 
 ## Settings → Updates says "This build cannot update itself"
+
+On Linux, AUR and other repackaged installs update through the system package manager. The in-app updater supports AppImage and official `.deb` installs owned by dpkg with the Debian package tools available.
 
 Self-update needs the `app-update.yml` file that release installers ship in the app's resources folder. A custom, repackaged or locally built app without it used to fail with `ENOENT … app-update.yml` when you pressed Download; it now says so and offers no download. Install a release build from the [Releases page](https://github.com/debpalash/VoiceStudio/releases/latest) (or a beta from the same page) to get updates.
 

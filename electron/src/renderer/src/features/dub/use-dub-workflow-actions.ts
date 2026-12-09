@@ -21,6 +21,9 @@ import { argosPackInstall } from './argos-packs';
 import { type DubGuideStep } from './dub-project-guide';
 import { useLayoutEffect } from 'react';
 
+import { guidePane, openDubInspector } from './dub-inspector';
+import { setDubExportOpen } from './dub-export-popover';
+
 export interface DubWorkflowActionsInput {
   session: DubSession;
   selectedTranslationAgent: RepairAgentInfo | undefined;
@@ -47,7 +50,6 @@ export interface DubWorkflowActionsInput {
     } | null>
   >;
   effectiveTts: string;
-  setSidebarView: Dispatch<SetStateAction<'controls' | 'library'>>;
   setSidebarCollapsed: (collapsed: boolean) => void;
   setGuideDestination: Dispatch<SetStateAction<DubGuideStep | null>>;
   guideDestination: DubGuideStep | null;
@@ -66,8 +68,9 @@ export interface DubWorkflowActionsInput {
   sourceGuide: RefObject<HTMLDivElement | null>;
   languageGuide: RefObject<HTMLDivElement | null>;
   exportGuide: RefObject<HTMLDivElement | null>;
+  /** With a preview monitor, export opens from its Export button; without one, from a sidebar pane. */
+  hasMonitor: boolean;
   mainScroll: RefObject<HTMLDivElement | null>;
-  sidebarView: 'controls' | 'library';
   sidebarCollapsed: boolean;
 }
 
@@ -92,7 +95,6 @@ export function useDubWorkflowActions({
   busy,
   setGenerationReview,
   effectiveTts,
-  setSidebarView,
   setSidebarCollapsed,
   setGuideDestination,
   guideDestination,
@@ -101,8 +103,8 @@ export function useDubWorkflowActions({
   sourceGuide,
   languageGuide,
   exportGuide,
+  hasMonitor,
   mainScroll,
-  sidebarView,
   sidebarCollapsed,
 }: DubWorkflowActionsInput) {
   const translateTargets = async (forceAgent = false) => {
@@ -168,7 +170,11 @@ export function useDubWorkflowActions({
     });
   };
   const openExport = () => {
-    setSidebarView('controls');
+    if (hasMonitor) {
+      setDubExportOpen(true);
+      return;
+    }
+    openDubInspector('export');
     setSidebarCollapsed(false);
     setGuideDestination('export');
   };
@@ -181,8 +187,12 @@ export function useDubWorkflowActions({
       openExport();
       return;
     }
-    setSidebarView('controls');
     setSidebarCollapsed(false);
+    // Open the step's inspector pane in the same render, so the scroll below finds it visible.
+    // With voices ready but no script yet, Voice points at the narration switch,
+    // which lives in the Text pane.
+    const pane = guidePane(step, guide);
+    if (pane) openDubInspector(pane);
     setGuideDestination(step);
   };
   useLayoutEffect(() => {
@@ -199,22 +209,14 @@ export function useDubWorkflowActions({
       voice: voiceGuide.current,
       text: languageGuide.current,
       export: exportGuide.current,
-      narration: document.querySelector<HTMLDetailsElement>('[data-slot="dub-narration"]'),
+      narration: document.querySelector<HTMLElement>('[data-slot="dub-narration"]'),
     };
     const element = locations[destination];
-    if (destination === 'voice') {
-      const details = voiceGuide.current?.querySelector('details');
-      if (details) details.open = true;
-    }
-    if (destination === 'export') {
-      const details = element?.querySelector('details');
-      if (details) details.open = true;
-    }
-    if (destination === 'narration' && locations.narration) locations.narration.open = true;
+    unfoldTo(element);
     if (destination === 'text') mainScroll.current?.scrollTo({ top: 0, behavior: 'smooth' });
     element?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     setGuideDestination(null);
-  }, [guideDestination, guide.voiceReady, guide.scriptReady, sidebarView, sidebarCollapsed]);
+  }, [guideDestination, guide.voiceReady, guide.scriptReady, sidebarCollapsed]);
   return {
     translateTargets,
     installArgosLanguagePacks,
@@ -223,4 +225,14 @@ export function useDubWorkflowActions({
     openExport,
     selectGuideStep,
   };
+}
+
+/** Opens every folded group (Advanced) around a guide target, so the scroll lands on it. */
+export function unfoldTo(element: Element | null | undefined) {
+  for (
+    let group = element?.closest('details');
+    group;
+    group = group.parentElement?.closest('details')
+  )
+    group.open = true;
 }

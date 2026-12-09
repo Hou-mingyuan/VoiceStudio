@@ -1,4 +1,3 @@
-import { DubNarrationPanel } from './dub-narration-panel';
 import { DubProjectGuide } from './dub-project-guide';
 import { DubGenerationReview } from './dub-generation-review';
 import type { DubPageModel } from './use-dub-page-model';
@@ -6,16 +5,12 @@ import type { DubPageModel } from './use-dub-page-model';
 export function DubWorkflowSlot({ model }: { model: DubPageModel }) {
   const {
     session,
-    playbackSource,
-    setSidebarView,
-    narrationDisclosure,
     target,
     code,
     readinessMessage,
     busy,
     incrementalPlan,
     guide,
-    setSidebarCollapsed,
     batchTargets,
     openCueOptions,
     executeGeneration,
@@ -35,18 +30,6 @@ export function DubWorkflowSlot({ model }: { model: DubPageModel }) {
           onSelect={selectGuideStep}
         />
       )}
-      <DubNarrationPanel
-        key={playbackSource}
-        onLocate={openCueOptions}
-        onUseCaptions={() => {
-          setSidebarView('controls');
-          setSidebarCollapsed(false);
-        }}
-        session={session}
-        code={code}
-        disabled={busy || Boolean(session.recovery)}
-        disclosure={narrationDisclosure}
-      />
       {guide.nextStep === 'audio' &&
         code &&
         !busy &&

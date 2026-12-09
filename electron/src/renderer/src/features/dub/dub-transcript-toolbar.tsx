@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { LIVE_PREVIEW_KEY, describeMirrorOutcome } from './dub-workspace-helpers';
 import { allSegmentsSelected } from './dub-page-helpers';
 import { Menu } from '@base-ui/react/menu';
@@ -34,6 +35,7 @@ import {
   restoreDubSegments,
   skipFailedDubTranslations,
 } from './dub-session';
+import { cn } from '@/lib/utils';
 import { useTranslation } from 'react-i18next';
 import type { DubTranscriptProps } from './dub-transcript-props';
 
@@ -66,7 +68,14 @@ export function DubTranscriptToolbar({
   target,
   verificationPublication,
   verifyDub,
-}: Pick<
+  navigation,
+  findToggle,
+}: {
+  /** The cue-number jump, beside the title. */
+  navigation?: ReactNode;
+  /** Opens transcript search, at the start of the actions. */
+  findToggle?: ReactNode;
+} & Pick<
   DubTranscriptProps,
   | 'activeTranslationProgress'
   | 'batchTargets'
@@ -98,16 +107,45 @@ export function DubTranscriptToolbar({
   | 'verifyDub'
 >) {
   const { t } = useTranslation();
-  const allSelected =
-    allSegmentsSelected(selectedSegmentIds, session.segments);
+  const allSelected = allSegmentsSelected(selectedSegmentIds, session.segments);
   return (
     <div
       data-slot="dub-transcript-toolbar"
-      className="grid min-h-10 w-full min-w-0 shrink-0 grid-cols-[auto_minmax(0,1fr)] items-center border-b border-border/60 px-3 py-1"
+      data-dock-handle=""
+      className="grid min-h-10 w-full min-w-0 shrink-0 grid-cols-[auto_minmax(0,1fr)] items-center border-b border-border/60 px-3 py-px"
       style={{ backgroundColor: 'var(--background)' }}
     >
       <div className="col-start-1 row-start-1 flex min-w-0 items-center gap-1.5">
-        <h2 className="shrink-0 text-sm font-semibold">{t('dub.transcript')}</h2>
+        <h2
+          className={cn(
+            'shrink-0 text-sm font-semibold',
+            // A narrow pane gives the title's room to its controls; the panel still names it.
+            'sr-only @min-[40rem]/script:not-sr-only',
+          )}
+        >
+          {t('dub.transcript')}
+        </h2>
+        {batchTargets.length > 1 && (
+          <>
+            <LanguagePicker
+              value={target}
+              ariaLabel={t('dub.target_language')}
+              options={batchTargets.map((item) => item.lang)}
+              disabled={busy || cancelling || Boolean(session.recovery)}
+              onValueChange={(language) => {
+                const next = batchTargets.find((item) => item.lang === language);
+                if (next) switchDubEditingLanguage(next);
+              }}
+              className="h-8 w-28 min-w-0 shrink bg-muted/30 @min-[32rem]/script:w-32"
+            />
+            <span
+              className="hidden shrink-0 rounded-md bg-muted/40 px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground @min-[32rem]/script:inline"
+              title={`${activeTranslationProgress.ready}/${activeTranslationProgress.total}`}
+            >
+              {activeTranslationProgress.ready}/{activeTranslationProgress.total}
+            </span>
+          </>
+        )}
         <Button
           data-slot="dub-live-preview-toggle"
           size="sm"
@@ -128,36 +166,12 @@ export function DubTranscriptToolbar({
           }}
         >
           <HeadphonesIcon />
-          <span className="hidden @min-[47rem]/script:inline">{t('dub.live_preview')}</span>
+          <span className="hidden @min-[60rem]/script:inline">{t('dub.live_preview')}</span>
         </Button>
-      </div>
-      <div className="contents">
-        {batchTargets.length > 1 && (
-          <div className="col-span-full row-start-2 flex min-w-0 items-center gap-2 py-1">
-            <span className="hidden text-xs text-muted-foreground @min-[47rem]/script:inline">
-              {t('dub.target_language')}
-            </span>
-            <LanguagePicker
-              value={target}
-              ariaLabel={t('dub.target_language')}
-              options={batchTargets.map((item) => item.lang)}
-              disabled={busy || cancelling || Boolean(session.recovery)}
-              onValueChange={(language) => {
-                const next = batchTargets.find((item) => item.lang === language);
-                if (next) switchDubEditingLanguage(next);
-              }}
-              className="w-40 bg-muted/30 sm:w-48"
-            />
-            <span
-              className="shrink-0 rounded-md bg-muted/40 px-2 py-1 text-xs tabular-nums text-muted-foreground"
-              title={`${activeTranslationProgress.ready}/${activeTranslationProgress.total}`}
-            >
-              {activeTranslationProgress.ready}/{activeTranslationProgress.total}
-            </span>
-          </div>
-        )}
+        {navigation}
       </div>
       <div className="col-start-2 row-start-1 flex min-w-0 items-center gap-1 overflow-x-auto ps-2 [scrollbar-width:thin] [&>button:first-child]:ms-auto">
+        {findToggle}
         <Button
           size="sm"
           variant="ghost"
@@ -173,10 +187,10 @@ export function DubTranscriptToolbar({
           }
         >
           <CheckCheckIcon />
-          {t('projects.all')}
+          <span className="hidden @min-[44rem]/script:inline">{t('projects.all')}</span>
         </Button>
         <Button
-          size="sm"
+          size="icon-sm"
           variant="ghost"
           aria-label={t('segmentEditing.undo')}
           title={t('segmentEditing.undo')}
@@ -184,10 +198,9 @@ export function DubTranscriptToolbar({
           onClick={undoDubEdit}
         >
           <Undo2Icon />
-          <span className="hidden @min-[55rem]/script:inline">{t('segmentEditing.undo')}</span>
         </Button>
         <Button
-          size="sm"
+          size="icon-sm"
           variant="ghost"
           aria-label={t('segmentEditing.redo')}
           title={t('segmentEditing.redo')}
@@ -195,7 +208,6 @@ export function DubTranscriptToolbar({
           onClick={redoDubEdit}
         >
           <Redo2Icon />
-          <span className="hidden @min-[55rem]/script:inline">{t('segmentEditing.redo')}</span>
         </Button>
         {failedTranslationCount > 0 && code && (
           <Button
@@ -214,44 +226,13 @@ export function DubTranscriptToolbar({
             })}
           </Button>
         )}
-        <Button
-          size="sm"
-          variant={pasteTranslationOpen ? 'secondary' : 'ghost'}
-          disabled={busy || Boolean(session.recovery) || !code}
-          aria-expanded={pasteTranslationOpen}
-          aria-label={t('dub.paste_translation_btn')}
-          title={t('dub.paste_translation_btn')}
-          onClick={() => {
-            setPasteTranslationOpen((open) => !open);
-            setGlossaryOpen(false);
-          }}
-        >
-          <ClipboardPasteIcon />
-          <span className="hidden @min-[47rem]/script:inline">
-            {t('dub.paste_translation_btn')}
-          </span>
-        </Button>
-        <Button
-          size="sm"
-          variant={glossaryOpen ? 'secondary' : 'ghost'}
-          disabled={busy || Boolean(session.recovery) || !code || !session.jobId}
-          aria-expanded={glossaryOpen}
-          aria-label={glossaryLabel}
-          title={glossaryLabel}
-          onClick={() => {
-            setGlossaryOpen((open) => !open);
-            setPasteTranslationOpen(false);
-          }}
-        >
-          <BookOpenIcon />
-          <span className="hidden @min-[55rem]/script:inline">{glossaryLabel}</span>
-        </Button>
         <Menu.Root>
           <Menu.Trigger
             disabled={busy || Boolean(session.recovery)}
             aria-label={t('segmentEditing.more')}
             className={buttonVariants({
-              variant: 'ghost',
+              // Lit while one of its panels (pasted translation, glossary) is open.
+              variant: pasteTranslationOpen || glossaryOpen ? 'secondary' : 'ghost',
               size: 'icon-sm',
             })}
           >
@@ -264,6 +245,30 @@ export function DubTranscriptToolbar({
           <Menu.Portal>
             <Menu.Positioner sideOffset={6} align="end" className="z-50">
               <Menu.Popup className="min-w-52 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg outline-none">
+                {/* Occasional tools live here so the row keeps to what is used on every line. */}
+                <Menu.Item
+                  disabled={!code}
+                  onClick={() => {
+                    setPasteTranslationOpen((open) => !open);
+                    setGlossaryOpen(false);
+                  }}
+                  className="flex cursor-default items-center gap-2 rounded-md px-3 py-2 text-sm outline-none data-disabled:opacity-40 data-highlighted:bg-accent"
+                >
+                  <ClipboardPasteIcon className="size-4" />
+                  {t('dub.paste_translation_btn')}
+                </Menu.Item>
+                <Menu.Item
+                  disabled={!code || !session.jobId}
+                  onClick={() => {
+                    setGlossaryOpen((open) => !open);
+                    setPasteTranslationOpen(false);
+                  }}
+                  className="flex cursor-default items-center gap-2 rounded-md px-3 py-2 text-sm outline-none data-disabled:opacity-40 data-highlighted:bg-accent"
+                >
+                  <BookOpenIcon className="size-4" />
+                  {glossaryLabel}
+                </Menu.Item>
+                <Menu.Separator className="mx-1 my-1 h-px bg-border" />
                 <Menu.Item
                   disabled={!session.jobId || Boolean(session.narration?.enabled)}
                   onClick={() =>

@@ -5,7 +5,6 @@ import { usePerformanceProfile } from '@/hooks/use-performance-profile';
 import { useRef, useState, useLayoutEffect } from 'react';
 import { type DubGuideStep } from './dub-project-guide';
 import { type DubGenerationOptions } from './dub-generation-request';
-import { useDubNarrationDisclosure } from './dub-narration-panel';
 import { translationTargetCode } from '@/lib/translation-targets';
 import { type RepairAgentInfo, type RepairAgentId } from '../../../../preload/index.d';
 import { LIVE_PREVIEW_KEY } from './dub-workspace-helpers';
@@ -31,7 +30,6 @@ export function useDubSessionState({ t }: DubSessionStateInput) {
   const input = useRef<HTMLInputElement>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [savingBeforeNew, setSavingBeforeNew] = useState(false);
-  const [sidebarView, setSidebarView] = useState<'controls' | 'library'>('controls');
   const [paneChoice, setPaneChoice] = useState<{ jobId: string | null; collapsed: boolean }>();
   const [launchControlsCollapsed, setLaunchControlsCollapsed] = useState(true);
   const [guideDestination, setGuideDestination] = useState<DubGuideStep | null>(null);
@@ -50,7 +48,6 @@ export function useDubSessionState({ t }: DubSessionStateInput) {
       generationReview.effectiveTts !== effectiveTts),
   );
   const reviewOptions = reviewDraftChanged ? null : generationReview?.options;
-  const narrationDisclosure = useDubNarrationDisclosure(playbackSource);
   useLayoutEffect(() => {
     if (reviewDraftChanged) setGenerationReview(null);
   }, [reviewDraftChanged]);
@@ -147,8 +144,6 @@ export function useDubSessionState({ t }: DubSessionStateInput) {
     setNewProjectOpen,
     savingBeforeNew,
     setSavingBeforeNew,
-    sidebarView,
-    setSidebarView,
     paneChoice,
     setPaneChoice,
     launchControlsCollapsed,
@@ -162,7 +157,6 @@ export function useDubSessionState({ t }: DubSessionStateInput) {
     generationReview,
     setGenerationReview,
     reviewOptions,
-    narrationDisclosure,
     cursors,
     mainScroll,
     mainScrollContent,

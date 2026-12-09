@@ -533,6 +533,22 @@ async function dependencyStamp(
 }
 
 /**
+ * Whether the ready marker names a build this bundle accepts; null when that
+ * cannot be established (no marker, unreadable marker or bundle).
+ */
+export async function runtimeStampAccepted(
+  bundle: string,
+  project: string,
+): Promise<boolean | null> {
+  try {
+    const marker = await readFile(join(project, RUNTIME_READY_MARKER), 'utf8');
+    return (await acceptedStamps(bundle)).includes(marker);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Markers proving the installed environment fits this host's torch flavour.
  * An inferred CPU choice also accepts a pre-existing default (CUDA) environment:
  * it runs fine on CPU and must not be discarded just because this version learned
@@ -1326,6 +1342,7 @@ async function prefetchLockedWheels(
   mirror: string | null,
   reserveBytes: number,
   { log = () => {}, transfer }: MirrorReporter,
+  fallbackMirror: string | null = null,
 ): Promise<Map<string, string>> {
   const connections = prefetchConnections();
   if (connections < 2) return new Map();
@@ -1360,6 +1377,7 @@ async function prefetchLockedWheels(
       probeSize,
       signal,
       mirror,
+      fallbackMirror,
       reserveBytes,
       log,
       transfer,
@@ -1398,7 +1416,7 @@ function errorSummary(error: unknown): string {
 }
 
 const TRANSIENT_DOWNLOAD_RE =
-  /HTTP status server error|(?:status|HTTP)[^\n]{0,40}\b50[0234]\b|\b50[0234] (?:Gateway|Service|Bad)|Gateway Time-?out|Service Unavailable|Bad Gateway|Request failed after \d+ retries|(?:download|request|connect\w*|operation|read) timed out|ETIMEDOUT|ECONNRESET|connection (?:reset|closed)|error sending request|dns error|Temporary failure/i;
+  /HTTP status server error|(?:status|HTTP)[^\n]{0,40}\b50[0234]\b|\b50[0234] (?:Gateway|Service|Bad)|Gateway Time-?out|Service Unavailable|Bad Gateway|Request failed after \d+ retries|(?:download|request|connect\w*|operation|read) timed out|failed to download distribution due to network timeout|ETIMEDOUT|ECONNRESET|connection (?:reset|closed)|error sending request|dns error|Temporary failure/i;
 
 /** Delays before the extra whole-sync attempts when a download hit a temporary server/network fault. */
 export const TRANSIENT_SYNC_DELAYS_MS: readonly number[] = [5_000, 20_000];
@@ -1892,6 +1910,8 @@ export async function installRuntime(
     mirror,
     requiredBytes,
     downloads,
+    // Auto may leave a crawling PyPI link for the mirror, as the sync does.
+    region === 'auto' && !mirror ? AUTO_PYPI_MIRROR : null,
   );
   // A mirror failure falls back to the origin first; only when that also hits a
   // temporary server or network fault does the whole sync repeat.

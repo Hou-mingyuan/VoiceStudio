@@ -12,7 +12,7 @@ import soundfile as sf
 
 from schemas.requests import DubRequest
 
-# Trimming eases the last 25 ms to zero (#4229); probe the take's real tail
+# Trimming eases the take's end to zero (#4229); probe the take's real tail
 # 50 ms (at 24 kHz) before the end to prove no words were cut.
 _BEFORE_TAIL_FADE = -1200
 
@@ -149,7 +149,7 @@ def test_strict_slot_keeps_full_cache_and_fits_the_tail(render_dub, monkeypatch,
     monkeypatch.setattr(dg, "apply_rvc", lambda _: None)
     calls=[]
     async def stretch(wav, target, sr):
-        # Probe just before the 25 ms tail fade (#4229): the loud tail must arrive uncut.
+        # Probe just before the tail fade (#4229): the loud tail must arrive uncut.
         calls.append((wav.shape[-1], target, float(wav[0,-2000])))
         return torch.nn.functional.interpolate(wav.unsqueeze(0),size=target,mode='linear').squeeze(0)
     monkeypatch.setattr(dg, '_pitch_preserving_stretch', stretch)
@@ -216,7 +216,7 @@ def test_timing_trims_edge_silence_but_keeps_internal_pauses():
     wav = torch.cat((torch.zeros(1, 1000), torch.ones(1, 200)*.1,
                      torch.zeros(1, 200), torch.ones(1, 200)*.1, torch.zeros(1,1000)), dim=-1)
     result = trim_speech_padding(wav, 1000)
-    assert result.shape[-1] == 700
+    assert result.shape[-1] == 50 + 600 + 150  # 50 ms lead-in, 150 ms tail (#4711)
     assert torch.equal(result[..., 250:450], torch.zeros(1,200))
 
 
@@ -443,7 +443,60 @@ def test_long_phrase_stops_before_generating_the_rest(render_dub):
     events = render_dub.run(segments=[dict(start=0, end=1, text='first'), dict(start=1, end=2, text='later')], segment_ids=['a', 'b'])
     assert events[-1]['error_code'] == 'dub_timing_overflow'
     assert events[-1]['segment_id'] == 'a'
+    assert events[-1]['speech_s'] == pytest.approx(3)
+    assert events[-1]['room_s'] == pytest.approx(1)
     assert len(render_dub.generated) == 1
+
+
+def test_overflow_counts_the_gap_and_budget_a_line_may_use(render_dub):
+    """The reported room is what the check allowed, not the cue's own length."""
+    render_dub.output[0] = lambda: torch.ones(1, 72000) * .1
+    events = render_dub.run(
+        segments=[dict(start=0, end=1, text='first'), dict(start=1.2, end=2, text='later')],
+        segment_ids=['a', 'b'], overflow_budget_s=.5,
+    )
+    assert events[-1]['error_code'] == 'dub_timing_overflow'
+    assert events[-1]['speech_s'] == pytest.approx(3)
+    assert events[-1]['room_s'] == pytest.approx(1 + .5 + .15)
+
+
+def test_remixed_take_that_no_longer_fits_reports_both_lengths(render_dub):
+    """A re-mix checks saved speech against new timing without synthesizing it."""
+    render_dub.output[0] = lambda: torch.ones(1, 48000) * .1
+    first = render_dub.run(segments=[dict(start=0, end=3, text='hello')])
+    assert first[-1]['type'] == 'done'
+    events = render_dub.run(segments=[dict(start=0, end=1, text='hello')], regen_only=[])
+    assert events[-1]['error_code'] == 'dub_timing_overflow'
+    assert events[-1]['speech_s'] == pytest.approx(2)
+    assert events[-1]['room_s'] == pytest.approx(1)
+    assert len(render_dub.generated) == 1
+
+
+def test_fixed_window_overflow_reports_the_fitted_speech(render_dub, monkeypatch):
+    import api.routers.dub_generate as dg
+    render_dub.job['subtitle_only'] = True
+    render_dub.job['duration'] = 2
+    render_dub.output[0] = lambda: torch.ones(1, 48000) * .1
+    async def stretch(wav, target, sr):
+        return wav[..., :target + 240]  # a fit that lands 10 ms long
+    monkeypatch.setattr(dg, '_pitch_preserving_stretch', stretch)
+    events = render_dub.run(segments=[dict(start=0, end=1, text='hello')], auto_fit_overflow=True)
+    assert events[-1]['error_code'] == 'dub_timing_overflow'
+    assert 'subtitle window' in events[-1]['error']
+    assert events[-1]['speech_s'] == pytest.approx(1.01)
+    assert events[-1]['room_s'] == pytest.approx(1)
+
+
+def test_line_with_no_time_to_play_in_reports_zero_room(render_dub, monkeypatch):
+    """A cue that starts within a sample of the source's end has nothing to fit into."""
+    _stretch_linear(monkeypatch)
+    render_dub.job['duration'] = 1.0
+    render_dub.output[0] = lambda: torch.ones(1, 48000) * .1
+    events = render_dub.run(segments=[dict(start=1 - 1e-5, end=2, text='hello')], auto_fit_overflow=True)
+    assert events[-1]['error_code'] == 'dub_timing_overflow'
+    assert 'no time to play in' in events[-1]['error']
+    assert events[-1]['speech_s'] == pytest.approx(2)
+    assert events[-1]['room_s'] == 0
 
 
 def test_synthesis_failure_reuses_completed_rows_on_retry(render_dub):
@@ -538,6 +591,10 @@ def test_default_smart_fit_overflow_still_blocks_without_rescue(render_dub):
     events = render_dub.run(timing_strategy='smart_fit',
         fit_options={'allow_video_retime': False, 'audio_rate_cap': 1.2, 'max_audio_only_rate': 1.2})
     assert events[-1]['error_code'] == 'dub_timing_overflow'
+    assert 'fitting limits' in events[-1]['error']
+    # Two seconds of speech at the 1.8x audio-only ceiling, against the second the source has.
+    assert events[-1]['speech_s'] == pytest.approx(2 / 1.8, abs=1e-3)
+    assert events[-1]['room_s'] == pytest.approx(1)
     assert not any(e['type'] == 'done' for e in events)
     assert not render_dub.job['dubbed_tracks']
 
@@ -865,7 +922,9 @@ def test_cold_engine_probe_runs_off_the_dubbing_event_loop(monkeypatch):
 
     monkeypatch.setattr(tts_backend, 'active_backend_id', lambda: 'omnivoice')
     monkeypatch.setattr(tts_backend, 'ensure_engine_licence', lambda cls: None)
-    monkeypatch.setattr(tts_backend.OmniVoiceBackend, 'is_available', staticmethod(unavailable))
+    # 'omnivoice' resolves to a host-specific subclass (e.g. the MPS subprocess
+    # backend on Apple Silicon), so patch whichever class the resolver returns.
+    monkeypatch.setattr(tts_backend.get_backend_class('omnivoice'), 'is_available', staticmethod(unavailable))
     with pytest.raises(ValueError, match='test engine unavailable'):
         asyncio.run(tts_backend.resolve_generation_backend(require_cloning=True))
     assert len(probe_threads) == 1

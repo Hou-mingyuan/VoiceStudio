@@ -4263,9 +4263,19 @@
       "title": "Enabled",
       "type": "boolean"
      },
+     "followed_by": {
+      "default": "",
+      "title": "Followed By",
+      "type": "string"
+     },
      "language": {
       "default": "*",
       "title": "Language",
+      "type": "string"
+     },
+     "preceded_by": {
+      "default": "",
+      "title": "Preceded By",
       "type": "string"
      },
      "profile_id": {
@@ -4307,6 +4317,17 @@
       ],
       "title": "Enabled"
      },
+     "followed_by": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Followed By"
+     },
      "language": {
       "anyOf": [
        {
@@ -4317,6 +4338,17 @@
        }
       ],
       "title": "Language"
+     },
+     "preceded_by": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Preceded By"
      },
      "replacement": {
       "anyOf": [
@@ -7172,6 +7204,34 @@
      }
     },
     "title": "_SettingsBody",
+    "type": "object"
+   },
+   "_SharingAutoEnableBody": {
+    "properties": {
+     "lan_share": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Lan Share"
+     },
+     "tailscale_serve": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Tailscale Serve"
+     }
+    },
+    "title": "_SharingAutoEnableBody",
     "type": "object"
    },
    "_StarBody": {
@@ -10739,6 +10799,56 @@
     "summary": "Use Archetype"
    }
   },
+  "/audio-peaks/{name}": {
+   "get": {
+    "description": "Waveform outline of a saved output (``buckets`` peaks, 0-100).\n\nLets the Stories timeline draw a long render's waveform without the\nbrowser downloading and decoding the whole file. Cached per file\nversion, so redrawing at another zoom is instant.",
+    "operationId": "audio_peaks_audio_peaks__name__get",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "name",
+      "required": true,
+      "schema": {
+       "title": "Name",
+       "type": "string"
+      }
+     },
+     {
+      "in": "query",
+      "name": "buckets",
+      "required": false,
+      "schema": {
+       "default": 2000,
+       "maximum": 20000,
+       "minimum": 1,
+       "title": "Buckets",
+       "type": "integer"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Audio Peaks"
+   }
+  },
   "/audio/{audio_id}.mp3": {
    "get": {
     "description": "Serve the same render as /audio/<id>.wav, encoded as MP3 for export.\n\nUnlike Ogg/Opus this is a one-shot download, so it is not cached.",
@@ -12261,7 +12371,7 @@
   },
   "/community/sources": {
    "get": {
-    "description": "The content repos the gallery loads from (default: omnivoice-gallery).",
+    "description": "The content repos the gallery loads from (default: voicestudio-gallery).",
     "operationId": "community_sources_community_sources_get",
     "responses": {
      "200": {
@@ -23321,6 +23431,58 @@
     "summary": "Set Env Var"
    }
   },
+  "/system/sharing/auto-enable": {
+   "get": {
+    "description": "Whether LAN sharing and/or Tailscale serve auto-enable on startup.",
+    "operationId": "get_sharing_auto_enable_system_sharing_auto_enable_get",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Get Sharing Auto Enable"
+   },
+   "put": {
+    "description": "Persist startup auto-enable preferences for LAN sharing and Tailscale serve.",
+    "operationId": "set_sharing_auto_enable_system_sharing_auto_enable_put",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/_SharingAutoEnableBody"
+       }
+      }
+     },
+     "required": true
+    },
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Set Sharing Auto Enable"
+   }
+  },
   "/system/tailscale/disable": {
    "post": {
     "operationId": "tailscale_disable_system_tailscale_disable_post",
@@ -23710,7 +23872,7 @@
   },
   "/transcribe": {
    "post": {
-    "description": "Transcribe an audio file to text.\n\nArgs:\n    audio: The audio file to transcribe.\n    language: Optional language hint (not currently used; auto-detected).\n    model: Whisper model size (legacy; ignored in dual-mode architecture).\n    mode: 'fast' (default) uses MLX Turbo for speed; 'accurate' uses\n          the selected ASR engine with word-level timing. 'reference' uses\n          the selected ASR engine without word-level timing.\n    refine: Opt-in local-LLM cleanup of the final text (disfluencies,\n          self-corrections, punctuation) \u2014 same pipeline the live\n          dictation socket uses. Off by default so MCP/CLI callers don't\n          pay LLM latency unless they ask; honours the user's\n          Settings \u2192 Dictation-refinement config and silently passes\n          through when no LLM backend is configured. The raw ``text``\n          is always returned; ``refined_text`` is added only when the\n          LLM actually changed something.\n    dictation: Opt-in flag for hotkey-dictation callers. When true, the\n          saved vocabulary hint is passed to engines that accept a\n          prompt. Off by default (file transcription, MCP/CLI stay\n          unbiased) and ignored in 'reference' mode.\n\n    diarize: Opt-in speaker identification ('accurate' mode only, which\n          is the mode with segment timings). Each segment gains a\n          ``speaker`` label and the response a ``speakers`` list. If the\n          diarization model is missing or fails, the transcript is still\n          returned with a ``diarization_error`` code and no labels.\n    num_speakers: Optional exact speaker count hint for diarization.\n\nReturns:\n    {\n        \"text\": \"full transcription\",\n        \"refined_text\": \"cleaned text\",   # only when refine=true changed it\n        \"segments\": [ {\"start\": 0.0, \"end\": 1.5, \"text\": \"...\"}, ... ],\n        \"language\": \"en\",\n        \"duration_s\": 4.2,\n        \"transcription_time_s\": 0.8,\n        \"engine\": \"mlx-whisper\"\n    }",
+    "description": "Transcribe an audio file to text.\n\nArgs:\n    audio: The audio or video file to transcribe (a video's audio track is used).\n    language: Optional language hint (not currently used; auto-detected).\n    model: Whisper model size (legacy; ignored in dual-mode architecture).\n    mode: 'fast' (default) uses MLX Turbo for speed; 'accurate' uses\n          the selected ASR engine with word-level timing. 'reference' uses\n          the selected ASR engine without word-level timing.\n    refine: Opt-in local-LLM cleanup of the final text (disfluencies,\n          self-corrections, punctuation) \u2014 same pipeline the live\n          dictation socket uses. Off by default so MCP/CLI callers don't\n          pay LLM latency unless they ask; honours the user's\n          Settings \u2192 Dictation-refinement config and silently passes\n          through when no LLM backend is configured. The raw ``text``\n          is always returned; ``refined_text`` is added only when the\n          LLM actually changed something.\n    dictation: Opt-in flag for hotkey-dictation callers. When true, the\n          saved vocabulary hint is passed to engines that accept a\n          prompt. Off by default (file transcription, MCP/CLI stay\n          unbiased) and ignored in 'reference' mode.\n\n    diarize: Opt-in speaker identification ('accurate' mode only, which\n          is the mode with segment timings). Each segment gains a\n          ``speaker`` label and the response a ``speakers`` list. If the\n          diarization model is missing or fails, the transcript is still\n          returned with a ``diarization_error`` code and no labels.\n    num_speakers: Optional exact speaker count hint for diarization.\n\nReturns:\n    {\n        \"text\": \"full transcription\",\n        \"refined_text\": \"cleaned text\",   # only when refine=true changed it\n        \"segments\": [ {\"start\": 0.0, \"end\": 1.5, \"text\": \"...\"}, ... ],\n        \"language\": \"en\",\n        \"duration_s\": 4.2,\n        \"transcription_time_s\": 0.8,\n        \"engine\": \"mlx-whisper\"\n    }",
     "operationId": "transcribe_audio_transcribe_post",
     "requestBody": {
      "content": {

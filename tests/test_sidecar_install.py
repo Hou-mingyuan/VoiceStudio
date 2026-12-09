@@ -55,7 +55,23 @@ def _clean_state(monkeypatch, tmp_path):
     for spec in si.SPECS.values():
         monkeypatch.setenv(spec.env_var, "")
         monkeypatch.delenv(spec.env_var)
+    # No test reaches the Hub: the revision's file list is unavailable unless a
+    # test supplies one, so weights checks fall back to the size floor.
+    _hub_lists(monkeypatch, None)
     yield
+
+
+def _hub_lists(monkeypatch, files):
+    """The Hub's file list for every revision: ``[(name, size)]``, or None for offline."""
+    import huggingface_hub
+    from huggingface_hub.hf_api import RepoFile
+
+    def list_repo_tree(self, repo_id, **_kwargs):
+        if files is None:
+            raise OSError("offline in tests")
+        return [RepoFile(path=name, size=size, oid="0" * 40) for name, size in files]
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "list_repo_tree", list_repo_tree)
 
 
 def _mk_spec(**over) -> si.SidecarSpec:
@@ -89,7 +105,7 @@ def _mock_subprocess_run(monkeypatch, run):
 def _fake_run_logged(created: list):
     """A _run_logged stand-in that fabricates git/uv side effects on disk."""
 
-    def run(job, argv, *, timeout, env=None):
+    def run(job, argv, *, timeout, env=None, **_kw):
         created.append(argv)
         prog = os.path.basename(argv[0])
         if prog.startswith("git") and argv[1] == "clone":
@@ -688,6 +704,115 @@ def test_weights_step_downloads_via_endpoint_autoselect(monkeypatch):
     assert si._weights_present(spec)
 
 
+def _fake_hub(monkeypatch, plan, write):
+    """A Hub that lists *plan* ``[(name, size)]`` and whose transfer calls *write*."""
+    import huggingface_hub
+
+    _hub_lists(monkeypatch, plan)
+
+    def fake_snapshot_download(**kwargs):
+        Path(kwargs["local_dir"]).mkdir(parents=True, exist_ok=True)
+        write(Path(kwargs["local_dir"]))
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot_download)
+    from services import endpoint_race
+    monkeypatch.setattr(endpoint_race, "effective_endpoint", lambda: None)
+    monkeypatch.setattr("services.token_resolver.resolve", lambda: None)
+
+
+def test_a_partial_multishard_download_is_never_marked_complete(monkeypatch):
+    """The Hub's own file list decides, not a 5 MB floor.
+
+    snapshot_download can return an already-incomplete snapshot instead of
+    raising (a metadata timeout). Marking that complete made the engine report
+    already_installed forever, so the documented "re-run to resume" never ran and
+    the model failed at load with a missing shard.
+    """
+    spec = _mk_spec(weights_repo_id="Example/Weights", weights_revision="rev-1")
+    wdir = si.managed_checkout(spec) / spec.weights_subdir
+    plan = [
+        ("config.yaml", 12),
+        ("shard-1.safetensors", 6 * 1024 * 1024),
+        ("shard-2.safetensors", 6 * 1024 * 1024),
+    ]
+
+    def write(directory: Path) -> None:
+        (directory / "config.yaml").write_bytes(b"model: fake\n")
+        # One finished shard clears the old floor; the second never arrived.
+        (directory / "shard-1.safetensors").write_bytes(b"\0" * (6 * 1024 * 1024))
+
+    _fake_hub(monkeypatch, plan, write)
+    job = si._new_job(spec.engine_id)
+    si._job_step(job, "fetch_weights")["state"] = "running"
+
+    with pytest.raises(si._StepError, match="interrupted"):
+        si._step_fetch_weights(spec, job)
+    assert not (wdir / si._WEIGHTS_COMPLETE_MARKER).exists(), (
+        "a partial snapshot must not be marked complete"
+    )
+    assert si._weights_present(spec) is False
+
+
+def test_an_older_local_file_never_certifies_a_new_revision(monkeypatch):
+    """An upgrade whose metadata request times out keeps the old local shard.
+
+    A local_dir dry run reports that old file's size when the metadata request
+    fails, so the size check passed and the marker certified stale weights
+    under the new revision. The revision's own tree listing decides instead.
+    """
+    spec = _mk_spec(weights_repo_id="Example/Weights", weights_revision="rev-2")
+    wdir = si.managed_checkout(spec) / spec.weights_subdir
+    wdir.mkdir(parents=True, exist_ok=True)
+    (wdir / "config.yaml").write_bytes(b"model: fake\n")
+    old_shard = b"\0" * (6 * 1024 * 1024)
+    (wdir / "shard-1.safetensors").write_bytes(old_shard)
+    plan = [("config.yaml", 12), ("shard-1.safetensors", 7 * 1024 * 1024)]
+
+    def keep_local_files(_directory: Path) -> None:
+        pass  # the transfer fell back to the files already there
+
+    _fake_hub(monkeypatch, plan, keep_local_files)
+    job = si._new_job(spec.engine_id)
+    si._job_step(job, "fetch_weights")["state"] = "running"
+
+    with pytest.raises(si._StepError, match="interrupted"):
+        si._step_fetch_weights(spec, job)
+    assert not (wdir / si._WEIGHTS_COMPLETE_MARKER).exists()
+
+
+def test_the_revision_file_list_never_reads_local_files(monkeypatch, tmp_path):
+    from services import hf_revisions
+
+    (tmp_path / "shard.bin").write_bytes(b"old")
+    _hub_lists(monkeypatch, [("shard.bin", 9), ("notes.md", 4)])
+    assert hf_revisions.fetch_revision_files(
+        repo_id="Example/Weights", revision="rev-2", local_dir=str(tmp_path),
+        allow_patterns=["*.bin"],
+    ) == [("shard.bin", 9)]
+    _hub_lists(monkeypatch, None)
+    assert hf_revisions.fetch_revision_files(repo_id="Example/Weights") is None
+
+
+def test_a_complete_download_is_marked_complete(monkeypatch):
+    spec = _mk_spec(weights_repo_id="Example/Weights", weights_revision="rev-1")
+    plan = [
+        ("config.yaml", 12),
+        ("shard-1.safetensors", 6 * 1024 * 1024),
+    ]
+
+    def write(directory: Path) -> None:
+        (directory / "config.yaml").write_bytes(b"model: fake\n")
+        (directory / "shard-1.safetensors").write_bytes(b"\0" * (6 * 1024 * 1024))
+
+    _fake_hub(monkeypatch, plan, write)
+    job = si._new_job(spec.engine_id)
+    si._job_step(job, "fetch_weights")["state"] = "running"
+
+    si._step_fetch_weights(spec, job)
+
+    assert si._weights_present(spec) is True
+
+
 @pytest.mark.parametrize("first,second", [
     ("https://hf-mirror.com", None),
     (None, "https://hf-mirror.com"),
@@ -1025,7 +1150,7 @@ def test_managed_indextts2_source_is_preserved_during_25_install(monkeypatch):
     checkout = si.managed_checkout(spec)
     argvs = []
 
-    def fake_run(job, argv, *, timeout, env=None):
+    def fake_run(job, argv, *, timeout, env=None, **_kw):
         argvs.append(argv)
         if argv[1] == "clone":
             checkout.mkdir(parents=True, exist_ok=True)
@@ -1456,7 +1581,7 @@ def test_a_real_upstream_layout_passes_source_validation(monkeypatch, engine_id)
     checkout, so its install could never get past fetching the source."""
     spec = si.get_spec(engine_id)
 
-    def fake_git(job, argv, *, timeout, env=None):
+    def fake_git(job, argv, *, timeout, env=None, **_kw):
         if argv[1] == "clone":
             checkout = Path(argv[-1])
             for rel in _UPSTREAM_ROOT_FILES[engine_id]:
@@ -1493,7 +1618,7 @@ def test_a_failed_dependency_install_is_repaired_not_reported_installed(monkeypa
     argvs = []
     ok_run = _fake_run_logged(argvs)
 
-    def pip_fails(job, argv, *, timeout, env=None):
+    def pip_fails(job, argv, *, timeout, env=None, **_kw):
         rc = ok_run(job, argv, timeout=timeout, env=env)
         return 1 if argv[1:3] == ["pip", "install"] else rc
 
@@ -1959,7 +2084,7 @@ def test_a_failed_dependency_install_names_the_windows_path_limit(monkeypatch, p
     bare "No such file or directory"."""
     spec = _mk_spec()
     monkeypatch.setattr(si, "_locate_uv", lambda: "/fake/uv")
-    monkeypatch.setattr(si, "_run_logged", lambda job, argv, *, timeout, env=None: 1)
+    monkeypatch.setattr(si, "_run_logged", lambda job, argv, *, timeout, env=None, **_kw: 1)
     monkeypatch.setattr(si.sys, "platform", platform)
     with pytest.raises(si._StepError) as err:
         si._step_install_deps(spec, si._new_job(spec.engine_id))
@@ -2218,7 +2343,7 @@ def test_missing_compiler_names_the_build_tools(monkeypatch, line):
     monkeypatch.setattr(si, "_locate_uv", lambda: "/fake/uv")
     monkeypatch.setattr(si, "_host_family", lambda: "cpu")
 
-    def failing_run(job, argv, timeout=None, env=None):
+    def failing_run(job, argv, timeout=None, env=None, **_kw):
         job["_last_run_output"] = deque(["Building pyworld", line])
         return 1
 

@@ -11,6 +11,7 @@ import logging
 from collections import OrderedDict
 import weakref
 
+from core.upload_copy import copy_upload
 from core.render_trace import timed as _render_timed
 import threading
 import traceback
@@ -28,7 +29,7 @@ from core.path_security import contained_join
 import functools
 from services.model_manager import (
     get_model, run_on_gpu_pool_guarded, GpuJobTimeoutError,
-    GpuPoolBusyError,
+    GpuPoolBusyError, CompiledInferenceAbandoned,
 )
 from services.generation_audio import save_generation_wav
 # Compatibility export used by archetype previews and the gallery renderer.
@@ -172,6 +173,47 @@ async def generated_ogg_opus(audio_id: str, request: Request):
                     _ogg_cache_bytes += len(encoded)
     return Response(encoded, media_type="audio/ogg")
 
+
+
+_peaks_cache: "OrderedDict[tuple, dict]" = OrderedDict()
+_PEAKS_CACHE_ENTRIES = 16
+
+
+# Decoding a render is real work (an ffmpeg pass over the whole file), so the
+# outline needs the same consumer tier that generates audio, not an open read.
+@router.get(
+    "/audio-peaks/{name}",
+    dependencies=[Depends(reject_cross_site_get), Depends(require_consumer)],
+)
+async def audio_peaks(name: str, buckets: int = Query(2000, ge=1, le=20000)):
+    """Waveform outline of a saved output (``buckets`` peaks, 0-100).
+
+    Lets the Stories timeline draw a long render's waveform without the
+    browser downloading and decoding the whole file. Cached per file
+    version, so redrawing at another zoom is instant."""
+    path = _safe_output_path(name)
+    if path is None or not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Audio file not found")
+    stat = os.stat(path)
+    key = (path, stat.st_mtime_ns, stat.st_size, buckets)
+    cached = _peaks_cache.get(key)
+    if cached is not None:
+        _peaks_cache.move_to_end(key)
+        return cached
+    from services.audio_io import audio_peaks as read_peaks
+    try:
+        result = await read_peaks(path, buckets)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=503, detail="Reading the waveform timed out; try again later"
+        ) from exc
+    except RuntimeError as exc:
+        logger.warning("Waveform peaks failed: %s", log_safe(exc))
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    _peaks_cache[key] = result
+    while len(_peaks_cache) > _PEAKS_CACHE_ENTRIES:
+        _peaks_cache.popitem(last=False)
+    return result
 
 
 @router.get(
@@ -624,8 +666,8 @@ def _trim_output_edges(audio_out, sample_rate):
 
     Engines pad every render with near-silence at both ends, so a plain
     Generate used to start and end with an audible blank. Same helper and
-    floor as the dub path (50 ms of context kept; internal pauses and dead
-    renders untouched). Non-tensor output passes through unchanged.
+    floor as the dub path (50 ms lead-in and 150 ms tail kept; internal pauses
+    and dead renders untouched). Non-tensor output passes through unchanged.
     """
     import torch
     from services.audio_dsp import trim_speech_padding
@@ -641,14 +683,30 @@ def _wants_edge_trim(effect_preset, duration=None):
     return (effect_preset or "broadcast") != "raw" and not duration
 
 
+def _absorb_span_margins(items, edge_silence_samples):
+    """Shorten each ('s', n) pause by the silence its neighbouring spans keep."""
+    out = []
+    for i, (kind, value) in enumerate(items):
+        if kind == "s":
+            if i > 0 and items[i - 1][0] == "a":
+                value -= edge_silence_samples(items[i - 1][1])[1]
+            if i + 1 < len(items) and items[i + 1][0] == "a":
+                value -= edge_silence_samples(items[i + 1][1])[0]
+            if value <= 0:
+                continue
+        out.append((kind, value))
+    return out
+
+
 def _render_with_pauses(gen_span, segments, sample_rate, *, trim_spans=False,
                         max_chunk_chars=0, crossfade_ms=0, dropped_sink=None,
                         pause_fill=None, trim_chunks=False):
     """Synthesize ``[(text, pause_ms), ...]`` spans and stitch silence between
     them (issue #276).
 
-    ``trim_spans`` strips each span's engine padding first, so a requested
-    pause is the pause the user hears, not pause + the engine's own silence.
+    ``trim_spans`` strips each span's engine padding first and counts the
+    short lead-in and tail a trim keeps toward the pause, so a requested
+    pause is the silence the user hears between speech.
 
     ``gen_span(text) -> torch.Tensor`` synthesizes one text span (raw model
     output). A silence buffer of ``pause_ms`` is inserted after a span when
@@ -722,7 +780,13 @@ def _render_with_pauses(gen_span, segments, sample_rate, *, trim_spans=False,
         total = sum(n for kind, n in items if kind == "s") or 1
         return torch.zeros(total, dtype=torch.float32)
 
-    from services.audio_dsp import fill_gaps
+    from services.audio_dsp import edge_silence_samples, fill_gaps
+
+    if trim_spans:
+        # A trimmed span keeps a short lead-in and its word's decay (#4711);
+        # count that silence toward the pause so the gap the user hears
+        # between speech is the pause they asked for.
+        items = _absorb_span_margins(items, edge_silence_samples)
 
     # Digital silence or room tone, per Settings (#3611).
     return torch.cat(fill_gaps(items, sample_rate, pause_fill), dim=-1)
@@ -1100,7 +1164,9 @@ def _legacy_nvidia_note() -> str:
 def _oom_friendly_reraise(e):
     """Best-effort cache flush + the user-facing OOM hint shared by both
     inference paths."""
-    if isinstance(e, GpuPoolBusyError):
+    # Neither is an engine fault: the pool is full, or an abandoned render
+    # still holds the compile thread (#4705). Each has its own owned reply.
+    if isinstance(e, (GpuPoolBusyError, CompiledInferenceAbandoned)):
         raise e
 
     import gc
@@ -2336,7 +2402,7 @@ async def generate_speech(
         try:
             suffix = _ref_upload_suffix(ref_audio.filename)
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as f:
-                f.write(await ref_audio.read())
+                await copy_upload(ref_audio, f)
                 ref_audio_path = f.name
                 cleanup_ref = True
                 ref_lease = _TempReferenceLease(ref_audio_path)
@@ -2971,6 +3037,17 @@ async def generate_speech(
         logger.error("Generate timed out: %s", e)
         raise HTTPException(
             status_code=503, detail=str(e),
+            headers={"Retry-After": "30", "X-OmniVoice-Retryable": "true"},
+        ) from e
+    except CompiledInferenceAbandoned as e:
+        # Not this request's failure: an abandoned render still holds the
+        # compile thread (#4705). Owned wait/restart remedy, retryable, not a
+        # 500 "couldn't synthesize" bug report.
+        from core.failure import COMPILED_INFERENCE_ABANDONED_MESSAGE
+
+        logger.warning("Generate refused: an abandoned render still holds the model")
+        raise HTTPException(
+            status_code=503, detail=COMPILED_INFERENCE_ABANDONED_MESSAGE,
             headers={"Retry-After": "30", "X-OmniVoice-Retryable": "true"},
         ) from e
     except InvalidBinaryError as e:

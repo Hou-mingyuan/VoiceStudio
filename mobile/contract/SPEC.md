@@ -292,6 +292,14 @@ All tabs work without pairing once on-device models are installed (see M2); the 
   Retry transient network/408/429/5xx failures with bounded exponential backoff,
   jitter and `Retry-After`; retry 403 from the original pinned URL to refresh
   expiring delivery URLs. Permanent failures require an explicit retry.
+  A transfer that receives no bytes for the transport's idle interval (120 s)
+  during time the app is running, with the connection its policy requires
+  available, is abandoned as a transient failure and retried, and that source is
+  demoted so the other source goes first until it delivers again. Completed
+  ranges are kept; the abandoned range continues only from resume data the
+  system provides, otherwise from its start. iOS cancels the system task (saving
+  any resume data) rather than reattaching it, because background sessions retry
+  timeouts silently and treat tasks started in the background as discretionary.
   iOS uses system background URLSession tasks and durable completion receipts;
   Android uses user-initiated transfer jobs on API 34+ and foreground WorkManager
   jobs on older supported devices; blocked foreground promotion retries without
@@ -566,7 +574,7 @@ Workflows on both platforms. These are native screens; no embedded desktop UI.
   gain, actual peak normalization with a −50 dBFS silence guard, and a noise gate.
   It preserves source media and synthetic provenance, supports WAV/M4A/MP3,
   and never loads a model or marks natural-only DSP as synthetic.
-- **Gallery** opens the public `debpalash/omnivoice-gallery` community catalogue
+- **Gallery** opens the public `debpalash/voicestudio-gallery` community catalogue
   directly on either phone, without pairing or installed models. Both builds bundle
   the same `community-gallery.json` snapshot (upstream manifest, 2026-10-26, retaining
   per-item author/licence); refresh it from the repository when updating the seed.

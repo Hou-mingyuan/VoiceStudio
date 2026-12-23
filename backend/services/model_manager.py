@@ -98,6 +98,7 @@ def _lazy_omnivoice():
 
 from core.config import IDLE_TIMEOUT_SECONDS, CPU_POOL_WORKERS
 from services import hub_kernels
+from services import windows_load_retry
 from core.generate_budget import (
     automatic_cpu_ceiling_s,
     cpu_auto_budget_s,
@@ -163,8 +164,34 @@ class _GuardedCpuPool(ThreadPoolExecutor):
         return super().submit(_guard_stopiteration(fn), *args, **kwargs)
 
 
+class _RvcPool(_GuardedCpuPool):
+    """Never queue audio behind a busy engine, even after a caller times out."""
+
+    def __init__(self):
+        super().__init__(max_workers=1, thread_name_prefix="rvc")
+        self._slot = threading.Lock()
+
+    def submit(self, fn, /, *args, **kwargs):
+        # Cancelling a queued Future leaves its closure (and all the samples)
+        # in ThreadPoolExecutor's queue until the stalled worker returns.
+        if not self._slot.acquire(blocking=False):
+            raise GpuPoolBusyError("RVC is still processing another recording.")
+        try:
+            job = super().submit(fn, *args, **kwargs)
+        except BaseException:
+            self._slot.release()
+            raise
+        # Only the underlying worker's completion or a pre-start cancellation
+        # frees the slot. Cancelling an asyncio waiter cannot release it.
+        job.add_done_callback(lambda _: self._slot.release())
+        return job
+
+
 _gpu_pool_singleton: "_ResilientGpuPool | None" = None
 _cpu_pool = _GuardedCpuPool(max_workers=CPU_POOL_WORKERS)
+# One mutable CPU engine serves singing and dubbing. A stalled conversion
+# must never occupy a worker needed for transcription in either shared pool.
+_rvc_pool = _RvcPool()
 
 
 def _workers_for_free_vram(free_gb: float) -> int:
@@ -604,6 +631,8 @@ class GpuPoolBusyError(TimeoutError):
     and scripted clients can back off instead of hammering a busy backend.
     """
 
+    diagnostic_expected = True  # saturation, not a fault
+
     def __init__(self, message: str, *, retry_after: float = 30.0):
         super().__init__(message)
         self.retry_after = max(1, int(round(retry_after)))
@@ -684,6 +713,23 @@ def _memory_bound_accelerator(
         or unified_memory_short(
             caps, min_vram_gb, family=runtime_family, vram_gb=vram_gb,
         )
+    )
+
+
+def supervised_request_timeout_s(budget_s: float) -> float:
+    """Socket timeout for one request to a server under ``supervise_child``.
+
+    Inside a job, whoever owns it decides when the server is stuck and cancels,
+    which kills the server. The socket timeout is then only a ceiling: a fixed
+    *budget_s* would cut off a server that is still working. Without a job
+    nothing else ends the request, so *budget_s* stands.
+    """
+    from services.inference_cancellation import current_cancellation
+
+    if current_cancellation() is None:
+        return budget_s
+    return budget_s + max(
+        MODEL_LOAD_EXTRA_TIMEOUT_S, PROGRESS_EXTENSION_BUDGETS * budget_s,
     )
 
 
@@ -958,6 +1004,9 @@ async def run_on_gpu_pool_guarded(fn, *, what: str = "GPU job",
         # First thing the worker does: tell the awaiting coroutine the
         # execution clock may start. call_soon_threadsafe is the only
         # loop-safe way to touch an asyncio primitive from a pool thread.
+        # Work outside a guarded job reports progress too and never clears it, so
+        # drop what this ident inherited before the waiter can read it.
+        _MODEL_LOAD_ACTIVITY.pop(threading.get_ident(), None)
         _ident_box["ident"] = threading.get_ident()
         _EXECUTION_CLOCK_PAUSES[threading.get_ident()] = [0.0, None]
         # Job-scoped, not thread-scoped: a later job reusing this worker must
@@ -1017,10 +1066,11 @@ async def run_on_gpu_pool_guarded(fn, *, what: str = "GPU job",
     finally:
         waiter.cancel()
 
-    if not done:
-        # Never picked up: cancel it out of the queue (a not-yet-started
-        # concurrent future cancels cleanly) and report saturation, NOT a
-        # too-heavy job.
+    # The worker can claim the job just as the queue timer expires, before
+    # the loop receives started.set(). Only successful cancellation proves
+    # it never ran. Otherwise keep watching this job under its execution
+    # budget instead of telling the caller it is safe to submit a duplicate.
+    if not done and concurrent_fut.cancel():
         _abandon()
         fut.add_done_callback(_swallow_abandoned)
         stats = gpu_pool_stats(ex)
@@ -2988,7 +3038,10 @@ def _load_model_sync():
             logger.info("PyTorch Whisper preload skipped; ASR will load on demand.")
         _preflight_truncated_weights(checkpoint)
 
-        def _load():
+        def _load_once():
+            # A retry waits first, and shutdown may have begun meanwhile.
+            if _shutting_down.is_set():
+                raise ModelLoadInterruptedByShutdown("model load skipped: backend shutting down")
             loaded = VoiceStudio.from_pretrained(
                 checkpoint, device_map=device,
                 dtype=getattr(torch, tts_dtype_name(device)), load_asr=False,
@@ -2997,6 +3050,13 @@ def _load_model_sync():
             )
             hub_kernels.bind(loaded)  # no-op without USE_HUB_KERNELS=1
             return loaded
+
+        def _reclaim_for_retry(exc: BaseException) -> None:
+            release_after_oom(exc)  # drops the failed attempt's partial weights
+            _release_idle_tts_memory("load")
+
+        def _load():
+            return windows_load_retry.load_with_retry(_load_once, reclaim=_reclaim_for_retry)
 
         def _recover_corrupt_weights(exc: BaseException):
             """Re-fetch weights that are on disk but unparseable (#1406).
@@ -3051,6 +3111,8 @@ def _load_model_sync():
             _set_loading("loading_weights", f"Loading TTS weights on {device}…")
             try:
                 return _load()
+            except ModelLoadInterruptedByShutdown:
+                raise  # its context is the damaged file, which is not why it stopped
             except Exception as exc2:
                 if not _is_corrupt_weights_error(exc2):
                     raise
@@ -4322,6 +4384,23 @@ def free_vram():
         _clear_cublas_workspaces(torch)
     release_device_cache(raise_on_failure=True)
     _release_mlx_cache()
+
+
+def bound_mlx_cache() -> None:
+    """Stop a loaded MLX model from hoarding freed memory between requests.
+
+    MLX keeps freed buffers for reuse, by default up to nearly all of the Mac's
+    memory, and every new text or audio length leaves buffers of another size.
+    Every MLX loader calls this first; the limit is process-wide and covers idle
+    buffers only, never what a request may allocate.
+    """
+    try:
+        import mlx.core as mx
+
+        # A quarter: smaller limits measured slower, because buffers are remade.
+        mx.set_cache_limit(int(mx.device_info()["memory_size"]) // 4)
+    except Exception:  # noqa: BLE001 — a memory saving must never stop a load
+        logger.debug("limiting the MLX buffer cache failed", exc_info=True)
 
 
 def _release_mlx_cache() -> None:

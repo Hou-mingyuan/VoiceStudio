@@ -68,6 +68,10 @@ and other failed operations. Normal cancellation, validation prompts, waiting
 for a network or scheduled retry, and an intentionally paused download are not
 failures. An internal generation deadline remains a reportable timeout, distinct
 from a user pressing Cancel. A no-progress observation does not cancel a valid running operation.
+Errors that tell you what to do, such as a reference clip that is too long or
+silent, a missing speech-to-text model or a required transcript, are not reported.
+When the backend has already queued a report for a failed request, it marks the
+response so the app does not report the same failure again.
 Reporting is best effort: an abruptly terminated or offline process cannot
 guarantee delivery; eligible crash summaries can be recovered on a later launch.
 
@@ -79,7 +83,8 @@ stored reports. Release builds receive the app ID and ingest key only through
 GitHub Actions Secrets, never public repository variables; build commands must
 not print either value. The default host remains `https://app.supermetry.com` from
 `config/analytics.json`. A separately configured `SUPERMETRY_APP_HOST` selects
-an operator's instance. The owner-configured packaged destination is
+an operator's instance. New packaged builds use the default host (owner-set
+2026-12-23). Versions 0.6.0 to 0.6.3-beta.1 send to
 `https://app.voicestudio.sh/api/public/v1/app-events`, owner-set
 2026-11-16; any other production host needs owner approval.
 Release workflows read the repository secrets `SUPERMETRY_APP_ID` and
@@ -118,7 +123,9 @@ The durable queue is limited to 64 records and 512 KiB per installation, expires
 after seven days, coalesces repeated failures and uses bounded retries with
 stable report IDs. One fingerprint may hold at most eight of those slots, so a
 failure that repeats often enough drops its own oldest record rather than
-evicting unrelated evidence that is still inside its retention window. Desktop
+evicting unrelated evidence that is still inside its retention window. Electron
+main also adds at most sixteen new reports of one fingerprint per hour; further
+repeats only raise the count on the next report it sends. Desktop
 allocates that total between main and the Python
 inbox. Recovered crashes retain the original accepted fault or heartbeat timestamp;
 restarting does not extend their retention. Turning reports off stops delivery
@@ -187,6 +194,11 @@ exit. An installer closing the app counts as a quit, except with close to tray
 on: the window then only hides, and the installer's forced kill is still
 reported, as is a Windows shutdown of an app started from a terminal without a
 window. A process that dies any other way is reported too.
+The engine process the desktop app runs follows the same rule: the app notes
+locally, before ending it, that the end is intentional, so a Windows sign-out,
+restart or slow quit does not count as an engine crash. An engine that died on
+its own is still reported, and so is one that had stopped answering, unless it
+answers again in time to confirm the shutdown.
 A failed consent write is shown with Retry and leaves the current process off.
 On iOS, unread diagnostics consent also keeps reporting off and offers Retry.
 After the initial privacy check finishes, that read failure does not block

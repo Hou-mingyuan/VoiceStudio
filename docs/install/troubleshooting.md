@@ -82,7 +82,7 @@ The runtime folder is on a drive mounted with `noexec`. Choose a folder on anoth
 
 ### `RUNTIME_DOWNLOAD_STALLED`
 
-A runtime download received no data for a long time. The multi-connection pre-download of large wheels moves to the other PyPI source (the regional mirror or files.pythonhosted.org, when the download region allows one) if a wheel arrives at under 50 KB/s for 60 seconds, and gives up and leaves the rest to uv when the last source is that slow too or sends nothing for 60 seconds; which then downloads them (and shows the stall below if it also gets no data). Setup stops a download that gets no data for 2 minutes, and repeats the install up to twice by itself after a stall or a temporary server error (such as 504 Gateway Timeout) before it shows this. Retry keeps finished packages and resumes large multi-connection downloads, but other partial downloads start again. Try another network, turn off your VPN or choose another download region.
+A runtime download received no data for a long time. The multi-connection pre-download of large wheels moves to the other PyPI source (the regional mirror or files.pythonhosted.org, when the download region allows one) if a wheel arrives at under 50 KB/s for 60 seconds, and gives up and leaves the rest to uv when the last source is that slow too or sends nothing for 60 seconds; which then downloads them (and shows the stall below if it also gets no data). Setup stops a download that gets no data for 2 minutes, and repeats the install up to twice by itself after a stall or a temporary server error (such as 504 Gateway Timeout) before it shows this. Retry keeps finished packages and resumes large multi-connection downloads, including the separate PyTorch download for CPU, ROCm and older NVIDIA (cu126) setups; other partial downloads start again. Try another network, turn off your VPN or choose another download region.
 
 Engine installs from Model Catalogue have the same guard: when a package download makes no progress (under 50 KB/s and no new output) for 2 minutes, the install stops it and tries once more — from PyPI if you set a mirror with `UV_INDEX_URL` or `UV_DEFAULT_INDEX` (the retry also drops that mirror from `UV_INDEX`, `UV_EXTRA_INDEX_URL` and `UV_FIND_LINKS`), otherwise from the same source over new connections. If that stalls too, the install fails with an error naming the package and the hosts it was downloading from. Packages that finished downloading are kept for the next attempt. Only the install's own downloads count as progress, so another engine installing at the same time cannot hide a stall; a download whose progress the install cannot see is left to the step's one-hour limit instead of being stopped.
 
@@ -100,7 +100,7 @@ interrupted wheel is kept incomplete rather than published as a finished file.
 
 ### `RUNTIME_DOWNLOAD_INTERRUPTED`
 
-The connection dropped during a runtime download, as in `peer closed connection without sending TLS close_notify`. Retry keeps finished packages and resumes large multi-connection downloads, but other partial downloads start again. The same advice as `RUNTIME_DOWNLOAD_STALLED` applies if it repeats. The setup screen names the host that could not be reached: when it is `github.com`, choose the China, Russia or Restricted download region so GitHub downloads go through its proxy.
+The connection dropped during a runtime download, as in `peer closed connection without sending TLS close_notify`. Retry keeps finished packages and resumes large multi-connection downloads (including the CPU, ROCm and cu126 PyTorch wheels), but other partial downloads start again. The same advice as `RUNTIME_DOWNLOAD_STALLED` applies if it repeats. The setup screen names the host that could not be reached: when it is `github.com`, choose the China, Russia or Restricted download region so GitHub downloads go through its proxy.
 
 ### `DISK_FULL`
 
@@ -134,7 +134,9 @@ This computer cannot run the local engine, or this is the wrong download for it.
 
 ### `SOURCE_ENV_INCOMPLETE`
 
-This source checkout's `.venv` is missing or incomplete. Run `bun run setup:api` in the checkout, let it finish, then press Retry.
+This source checkout's `.venv` is missing or incomplete. Run `bun run setup:api` in the checkout, let it finish without errors, then press Retry. If it stops with an error, that error is the cause: include its last lines in a report. `bun run dev`, `bun run dev:desktop`, `bun run desktop` and `bun run desktop-prod` prepare a fresh local environment. They skip Python setup for a saved remote backend or selected interpreter. With automatic PyTorch selection, they also leave an installed ROCm environment in place. `bun run start` skips setup.
+
+If you only want to use VoiceStudio, the [release installer](https://github.com/debpalash/VoiceStudio/releases/latest) needs none of this.
 
 ### `BROKEN_VENV`
 
@@ -243,6 +245,13 @@ the selected one is not on disk.
 Unknown or unverifiable ASR selections are skipped for automatic reference
 transcription. An explicitly selected OpenAI-compatible ASR provider retains its
 opt-in behavior; it does not need local model weights. Default ASR remains local.
+
+On Windows, a TTS model load that fails because another program (usually
+antivirus) is holding a model file is retried twice, and one that runs out of
+memory is retried once after idle models are released. If PyTorch cannot load
+one of its Windows libraries (`TORCH_DLL_LOAD_FAILED`), install the latest
+[Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe),
+update the graphics driver, then restart VoiceStudio.
 
 Streaming and HTTP generation failures can identify these causes. Electron and
 web clients show the recovery guidance in the selected language; API clients
@@ -965,6 +974,19 @@ files land where the app looks.)
 
 **Linked issue:** [#622](https://github.com/debpalash/VoiceStudio/issues/622)
 
+## A word from the reference clip turns up in the generated speech
+
+OmniVoice reads the reference transcript together with the clip. Words that are in
+the transcript but not in the audio are spoken at the start of a passage, which in
+a long script can be the middle. It usually means the clip was cut after it was
+transcribed, or speech recognition misheard its ending.
+
+1. Open the voice and play the clip. If it ends mid-word, or is longer than 20 seconds
+   (OmniVoice then picks and transcribes a passage itself and ignores your transcript),
+   replace it with one that ends in a short pause, 5 to 12 seconds long. Do this first:
+   choosing a new clip clears the transcript.
+2. Make the **Transcript** say exactly what you hear, including the last word, and save.
+
 ## "Backend unreachable: fetch failed" on Convert voice
 
 Builds up to 0.6.2-beta.1 gave up after five minutes on a conversion that was still running. Update, then convert again. A current build that says it **lost the connection to the backend** means the backend stopped or restarted: check **Settings → Logs → Backend**.
@@ -1462,6 +1484,14 @@ downloads that file as before. The files wait in the runtime's `.wheel-prefetch`
 folder and are deleted once the dependency install succeeds, including the
 partial parts of any file that fell back to uv's own download. Set `OMNIVOICE_SETUP_CONNECTIONS`
 to change the number of connections (up to 16), or to `1` to turn this off.
+
+**CPU, ROCm and older NVIDIA cards:** these get PyTorch in a separate step after
+the locked packages (the CPU, ROCm or CUDA 12.6 build). Its large wheel is
+fetched the same way, from the same PyTorch index (or `OMNIVOICE_TORCH_INDEX`),
+and checked against the sha256 that index page publishes. Unfinished parts wait
+in the runtime's `.tmp/torch-overlay-wheels` folder for the next attempt. Without
+a published hash, if the download fails, or with less than 8 GB of spare disk,
+the setup log says so and uv downloads it as before.
 
 **What Cancel keeps:** every file that finished downloading stays in the
 runtime's `.uv-cache` folder, and the next attempt reuses it, including after

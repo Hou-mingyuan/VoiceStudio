@@ -844,7 +844,10 @@ the installed PyTorch build separately from the adapter detected by Vulkan
 for OmniVoice GGUF. **Active (PyTorch)** can show **CPU** while a GGUF
 self-test confirms speech generation on the GPU. **Usage unavailable** in
 the live monitor means VoiceStudio has no GPU utilization reading. The
-memory allocated by PyTorch excludes the separate GGUF process.
+memory allocated by PyTorch excludes the separate GGUF process. On Apple
+Silicon the percentage is the macOS reading for the whole Mac. **App VRAM**
+counts only PyTorch memory in VoiceStudio's main process, so it leaves out
+engines that run in their own process.
 
 **Voice cloning on Windows and Linux x64** can use a Radeon through Vulkan
 even with CPU-only PyTorch. In the desktop installer, set **Settings →
@@ -1110,7 +1113,8 @@ writes. When the loop does stall, the backend log names the blocking call
   pool reset only stops *new* work from queueing behind it. That is why an
   immediate retry often failed too, and why a long batch could die a few
   segments in. **Give the abandoned job time to drain (or restart the backend)
-  before retrying.** The message now says so.
+  before retrying.** The message now says so. The default OmniVoice engine now
+  stops a cancelled or timed-out render after its current decoding step.
 
 On a compiled model (`torch.compile` with CUDA graphs, or FlashInfer) every
 generation runs on one dedicated model thread, so the abandoned job keeps that

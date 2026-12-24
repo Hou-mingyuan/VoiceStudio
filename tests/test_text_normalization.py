@@ -66,6 +66,19 @@ _CHANGE_CASES = [
     ("English", "a $3 Trillion economy", "a three Trillion dollars economy"),
     ("English", "about $250 thousand", "about two hundred and fifty thousand dollars"),
     ("English", "up to $2.50 million", "up to two point five million dollars"),
+    # Before a scale word the decimals are not cents, so any count is read.
+    ("English", "a $1.5 million deal", "a one point five million dollars deal"),
+    ("English", "worth £2.3 billion.", "worth two point three billion pounds."),
+    ("English", "€1.234 million", "one point two three four million euros"),
+    ("English", "$0.5 million", "zero point five million dollars"),
+    ("English", "$1.05 million", "one point zero five million dollars"),
+    ("English", "$1.0 million", "one million dollars"),
+    ("English", "$1.5 billion dollars", "one point five billion dollars"),
+    ("English", "$1.5 million-$2.5 million",
+     "one point five million dollars-two point five million dollars"),
+    ("English", "$1.5-2 million", "$1.5-2 million"),
+    ("English", "a $1.5 millionaire", "a $1.5 millionaire"),
+    ("English", "a $1.5 million-dollar deal", "a $1.5 million-dollar deal"),
     ("English", "a $5 millionaire", "a five dollars millionaire"),
     ("English", "worth $5 million dollars", "worth five million dollars"),
     ("English", "worth $5\nmillion today", "worth five million dollars today"),
@@ -77,6 +90,23 @@ _CHANGE_CASES = [
     ("English", "worth $5 million\ndollars today", "worth five million dollars today"),
     ("English", "a $5-dollar bill", "a $5-dollar bill"),
     ("English", "$5-10 million", "$5-10 million"),
+    # Pounds and euros are read like dollars, not as "£three point five zero".
+    ("English", "It costs £20.", "It costs twenty pounds."),
+    ("English", "a £3.50 coffee", "a three pounds, fifty pence coffee"),
+    ("English", "only £1.01 more", "only one pound, one penny more"),
+    ("English", "just £0.01 more", "just one penny more"),
+    ("English", "It costs €5", "It costs five euros"),
+    ("English", "only €1.00.", "only one euro."),
+    ("English", "€1.50 off", "one euro, fifty cents off"),
+    ("English", "a £5 million deal", "a five million pounds deal"),
+    ("English", "worth €2.50 billion euros", "worth two point five billion euros"),
+    ("English", "worth $5 million pounds", "worth five million dollars pounds"),
+    ("English", "£5-£10", "five pounds-ten pounds"),
+    ("English", "$5 million-€10 million", "five million dollars-ten million euros"),
+    ("English", "£5-$10", "five pounds-ten dollars"),
+    ("English", "€5 million-$10 million", "five million euros-ten million dollars"),
+    # A measurement after the price is not part of it.
+    ("English", "It costs $5 250ml", "It costs five dollars 250ml"),
     ("English", "rated 3.5 stars", "rated three point five stars"),
     # The written trailing zeros are spoken, not dropped by the float.
     ("English", "version 3.0 ships", "version three point zero ships"),
@@ -154,6 +184,13 @@ _CHANGE_CASES = [
     ("Portuguese", "ganhou R$ 2.000.000,00", "ganhou dois milhões de reais"),
     ("Portuguese", "ganhou R$ 5 milhões", "ganhou cinco milhões de reais"),
     ("Portuguese", "ganhou R$ 1 milhão", "ganhou um milhão de reais"),
+    ("Portuguese", "ganhou R$ 1,5 milhão", "ganhou um vírgula cinco milhão de reais"),
+    ("Portuguese", "R$ 2,3 bilhões de reais", "dois vírgula três bilhões de reais"),
+    ("Portuguese", "R$ 1,5 mil", "um vírgula cinco mil reais"),
+    ("Portuguese", "custa R$ 1,5", "custa R$ 1,5"),
+    # Exact even where a float would round the last digit.
+    ("Portuguese", "R$ 300.000.000,000003 mil",
+     "trezentos milhões vírgula zero zero zero zero zero três mil reais"),
     ("Portuguese", "ganhou R$ 3 bilhões", "ganhou três bilhões de reais"),
     ("Portuguese", "ganhou R$ 1.500 milhões", "ganhou mil e quinhentos milhões de reais"),
     ("Portuguese", "custa R$ 2 mil", "custa dois mil reais"),
@@ -182,6 +219,7 @@ _CHANGE_CASES = [
     # Narrow and no-break spaces (what French keyboards and word processors
     # insert) collapse to a plain space, and the group stays whole.
     ("French", "soit 1\u202f234\u00a0567 euros", "soit 1 234 567 euros"),
+    ("English", "It costs £12\u00a0000", "It costs £12 000"),
     # English keeps reading separate numbers: "2 100" is not a group there.
     ("English", "room 2 100 meters away", "room two one hundred meters away"),
     ("Russian", "у меня 42 кота", "у меня сорок два кота"),
@@ -343,6 +381,26 @@ _UNCHANGED_CASES = [
     ("English", "worth 1 000 000 dollars"),
     ("English", "It costs $1,000."),            # a dollar amount with a separator
     ("English", "It costs $5.5."),              # one decimal digit: not cents
+    # A number is not split from the currency sign in front of it.
+    ("English", "It costs £1,000."),
+    ("English", "It costs £5.5."),
+    # Space-grouped amounts stay whole, like "10 000" does.
+    ("English", "It costs $1 000."),
+    ("English", "It costs £1 000."),
+    ("English", "It costs €12 345 000 now"),
+    ("English", "It costs €1 000.50."),
+    # Behind a currency sign that holds for any last group, not only "000".
+    ("English", "It costs $1 250."),
+    ("English", "It costs £1 234 567 now"),
+    ("English", "It costs €12 345.50 now"),
+    ("English", "a ₹250 fare"),
+    ("English", "a ₹1 250 fare"),
+    ("English", "a ₩12 000 345 fare"),
+    ("English", "a ₹1 250.50 fare"),
+    ("English", "a £5-note"),
+    ("Dutch", "Het kost €5."),
+    ("German", "nur €20 heute"),
+    ("Turkish", "sadece ₺50"),
     ("English", "pages 3-5 tonight"),           # range
     ("English", "agent 007 reporting"),         # leading-zero code
     ("English", "see 3.5.1 in the docs"),       # version string
@@ -645,6 +703,21 @@ def test_long_runs_and_many_controls_stay_fast(raw):
     start = time.perf_counter()
     _strip_markdown_emphasis(raw)
     assert time.perf_counter() - start < 10
+
+
+def test_long_run_of_three_digit_numbers_stays_fast():
+    """A run of 3-digit groups without "000" was rescanned from each group, so
+    this text took over 20 s. The 10 s bound only trips on quadratic blowup."""
+    import time
+    raw = "123 " * 25000
+    start = time.perf_counter()
+    assert normalize_text(raw, "English").split(" one ")[0] == "one hundred and twenty-three"
+    assert time.perf_counter() - start < 10
+
+
+def test_space_group_ends_at_the_last_000_of_a_longer_run():
+    assert normalize_text("123 456 000 123 456", "English") == (
+        "123 456 000 one hundred and twenty-three four hundred and fifty-six")
 
 
 # ── Toggle: default ON + env override ────────────────────────────────────────

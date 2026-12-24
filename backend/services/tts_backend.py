@@ -1250,6 +1250,8 @@ def _reference_asr_identity() -> str:
     try:
         from services import asr_backend as ab
 
+        if not ab.asr_enabled():
+            return "none"
         parts = []
         if ab.asr_model_missing_error() is None:
             backend = ab.active_backend_id()
@@ -1909,8 +1911,11 @@ def generate_with_cached_ref(model, *, ref_audio, ref_text, **gen_kw):
                 if ref_audio else None
             )
         if prompt is not None:
+            from services.inference_cancellation import InferenceCancelled
             try:
                 return model.generate(voice_clone_prompt=prompt, **gen_kw)
+            except InferenceCancelled:
+                raise  # stopped on request; the voice prompt is fine
             except Exception as e:  # noqa: BLE001 — fall back to the inline ref
                 logger.warning("voice_clone_prompt generate failed; retrying inline ref: %s", e)
         with release_scope():
@@ -2040,6 +2045,9 @@ class OmniVoiceBackend(TTSBackend):
     @classmethod
     def is_available(cls) -> tuple[bool, str]:
         try:
+            from core.speechbrain_compat import install as harden_speechbrain
+
+            harden_speechbrain()
             import omnivoice.models.omnivoice  # noqa: F401
             return True, "ready"
         except Exception as e:

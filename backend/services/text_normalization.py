@@ -647,7 +647,8 @@ _TIME_RE = re.compile(r"(?<![\w:.,/$%*+-])([01]?\d|2[0-3]):([0-5]\d)(?![\w:/%*+-
 # EN-only ordinal, suffix verified in the callback ("2th" stays as-is).
 _ORDINAL_RE = re.compile(r"(?<![\w.,:/$%*+-])(\d{1,4})(st|nd|rd|th)(?![\w:/%*+-])(?![.,]\d)")
 
-# EN-only dollars: $N or $N.CC. "$1,000" and "$5.5" are blocked by the
+# EN-only dollars, pounds and euros: $N or $N.CC (any decimals before a scale
+# word: "$1.5 million"). "$1,000" and a bare "$5.5" are blocked by the
 # lookahead; a period or comma that ends the sentence or clause is not, the
 # same guard the integer and decimal rules use ("It costs $5." is spoken).
 # A following scale word is captured so it is read before the unit
@@ -666,12 +667,32 @@ _SOFT_GAP = r"(?:[ \u00a0\u202f]?\n[ \u00a0\u202f]?(?=[a-z])|[ \u00a0\u202f])"
 # left alone instead of becoming "five dollars*three" (see the boundary note
 # above _TIME_RE).
 _AMOUNT_START = r"(?<![\w.,:/$%*+])(?<!(?<!\w)-)"
-_SCALE_END = r"(?!\w|-(?!R?\$))"
+_SCALE_END = r"(?!\w|-(?!R?[$£€]))"
+_EN_SCALE = r"(?i:thousand|million|billion|trillion)"
+_PT_SCALE = r"(?i:mil|milh(?:ão|ões)|bilh(?:ão|ões)|trilh(?:ão|ões))"
+
+
+def _price_fraction(scale: str) -> str:
+    """Digits after a price's decimal mark: two are cents, and any other count
+    is only read before a scale word ("$1.5 million", never "$1.5")."""
+    return r"(\d{2}|\d{1,6}(?=" + _SOFT_GAP + scale + _SCALE_END + "))"
+
+
+# One pattern for every sign, so both sides of a mixed range ("£5-$10") are
+# matched in the text as written. A space-grouped amount ("£1 250") is rejected
+# whole; _grouped_spans keeps the later rules off its groups.
 _CURRENCY_RE = re.compile(
-    _AMOUNT_START + r"\$(\d{1,6})(?:\.(\d{2}))?(?![\w:/%*+])(?!-(?!R?\$))(?![.,]\d)"
-    r"(?:" + _SOFT_GAP + r"((?i:thousand|million|billion|trillion))" + _SCALE_END
-    + r"(?:" + _SOFT_GAP + r"(?i:dollars)(?!\w))?)?"
+    _AMOUNT_START + r"[$£€](?!\d{1,3}(?: \d{3})+(?!\w))"
+    r"(\d{1,6})(?:\." + _price_fraction(_EN_SCALE) + r")?(?![\w:/%*+])(?!-(?!R?[$£€]))(?![.,]\d)"
+    r"(?:" + _SOFT_GAP + r"(" + _EN_SCALE + r")" + _SCALE_END
+    + r"(" + _SOFT_GAP + r"(?i:dollars|pounds|euros?)(?!\w))?)?"
 )
+# sign -> one unit, several units, one hundredth, several hundredths
+_CURRENCY_UNITS = {
+    "$": ("dollar", "dollars", "cent", "cents"),
+    "£": ("pound", "pounds", "penny", "pence"),
+    "€": ("euro", "euros", "cent", "cents"),
+}
 
 # Portuguese clock times: 14h30, 14h, 14:30. Rejects durations (14:30:00).
 _PT_TIME_RE = re.compile(
@@ -683,8 +704,9 @@ _PT_TIME_RE = re.compile(
 # A grouped amount glued to `*` is rejected whole, so no shorter part of it matches.
 _BRL_CURRENCY_RE = re.compile(
     _AMOUNT_START + r"R\$\s*(?!\d{1,3}(?:[.\u00a0\u202f ]\d{3})+(?:,\d+)?\*)"
-    r"(\d{1,3}(?:[.\u00a0\u202f ]\d{3})+|\d{1,6})(?:,(\d{2}))?(?![\w:/%*+])(?!-(?!R?\$))(?![.,]\d)"
-    r"(?:" + _SOFT_GAP + r"((?i:mil|milh(?:ão|ões)|bilh(?:ão|ões)|trilh(?:ão|ões)))" + _SCALE_END
+    r"(\d{1,3}(?:[.\u00a0\u202f ]\d{3})+|\d{1,6})(?:," + _price_fraction(_PT_SCALE) + r")?"
+    r"(?![\w:/%*+])(?!-(?!R?\$))(?![.,]\d)"
+    r"(?:" + _SOFT_GAP + r"(" + _PT_SCALE + r")" + _SCALE_END
     + r"(?:" + _SOFT_GAP + r"(?:(?i:de)" + _SOFT_GAP + r")?(?i:reais)(?!\w))?)?"
 )
 
@@ -732,15 +754,35 @@ _SPACE_GROUP_RE = re.compile(
 # is "000" ("10 000", "12 345 000", "12 000%") is kept whole there, with every
 # earlier 3-digit group included: a "000" group never starts a number of its
 # own, and the integer rule used to speak the leading group and leave the zeros
-# behind ("ten 000", or "345 000" split off "12 345 000").
-_EN_SPACE_GROUP_RE = re.compile(
-    r"(?<![\w.,:/$%-])-?\d{1,3}(?: \d{3})*(?: 000)(?:\s?%)?(?![\w:/%-])(?![.,]\d)"
-)
+# behind ("ten 000", or "345 000" split off "12 345 000"). Right after a currency
+# sign the run is one price whatever its last group is ("£1 250", "€1 250.50").
+# Matched in two steps: one pattern would rescan the rest of a long run from
+# each of its groups, which is quadratic when the run has no "000".
+_EN_SPACE_RUN_RE = re.compile(r"(?<![\w.,:/$%-])(-?\d{1,3})(?: \d{3})+")
+_EN_SPACE_GROUP_END_RE = re.compile(r" 000(?:\s?%)?(?![\w:/%-])(?![.,]\d)")
+# Check the Unicode category in Python so unsupported currency signs follow
+# the same rule here as in _safe. Keep this scan independent of the 000 rule
+# which can otherwise consume only the prefix of a price like ₹12 000 345.
+_EN_GROUPED_PRICE_RE = re.compile(r"[^\w\s]\d{1,3}(?: \d{3})+(?!\w)(?:\.\d+)?")
+
+
+def _en_space_group_spans(text: str) -> list[tuple[int, int]]:
+    spans = []
+    for run in _EN_SPACE_RUN_RE.finditer(text):
+        # Every group after the first is a space and three digits.
+        for start in range(run.end() - 4, run.end(1) - 1, -4):
+            if end := _EN_SPACE_GROUP_END_RE.match(text, start):
+                spans.append((run.start(), end.end()))
+                break
+    return spans
 
 
 def _grouped_spans(text: str, lang: str) -> list[tuple[int, int]]:
     if lang == "en":
-        return [g.span() for g in _EN_SPACE_GROUP_RE.finditer(text)]
+        spans = _en_space_group_spans(text)
+        spans.extend((g.start() + 1, g.end()) for g in _EN_GROUPED_PRICE_RE.finditer(text)
+                     if unicodedata.category(text[g.start()]) == "Sc")
+        return spans
     if lang not in _COMMA_DECIMAL_LANGS:
         return []
     return [g.span() for g in _SPACE_GROUP_RE.finditer(text)]
@@ -798,10 +840,22 @@ def _numbers_to_words(text: str, lang: str, locale: Optional[str] = None) -> str
         whole = m.group(1).partition(".")[0]
         if _glued_to_mark(m) or (_leading_zero(whole) and not clock):
             return m.group(0)
+        # A number behind any currency sign no rule above has spoken ("€5" in
+        # Dutch, "₹250", "£5.5") stays an amount: "€vijf" is not readable.
+        if m.start() and unicodedata.category(m.string[m.start() - 1]) == "Sc":
+            return m.group(0)
         try:
             return render(m)
         except Exception:  # noqa: BLE001 — conservative: never mangle
             return m.group(0)
+
+    def _scaled_amount(whole: int, fraction: Optional[str]) -> str:
+        spoken = num2words(whole, lang=lang)
+        if not int(fraction or 0):
+            return spoken
+        # num2words goes through a float, which misreads a long fraction after
+        # a large whole part, so the fraction is read on its own ("zero point five").
+        return f"{spoken} {num2words(float(f'0.{fraction}'), lang=lang).partition(' ')[2]}"
 
     if lang == "en":
         def _time(m: re.Match) -> str:
@@ -827,25 +881,24 @@ def _numbers_to_words(text: str, lang: str, locale: Optional[str] = None) -> str
         text = _ORDINAL_RE.sub(lambda m: _safe(m, _ordinal), text)
 
         def _currency(m: re.Match) -> str:
-            dollars = int(m.group(1))
+            one, many, cent, cents_word = _CURRENCY_UNITS[m.group(0)[0]]
+            whole = int(m.group(1))
+            cents = int(m.group(2) or 0)
             if m.group(3):
                 # "$2.50 million" is "two point five million dollars".
-                cents = int(m.group(2) or 0)
-                amount = float(f"{dollars}.{m.group(2)}") if cents else dollars
-                return f"{num2words(amount, lang='en')} {m.group(3)} dollars"
-            unit = "dollar" if dollars == 1 else "dollars"
-            spoken = f"{num2words(dollars, lang='en')} {unit}"
-            if m.group(2) is None:
-                return spoken
-            cents = int(m.group(2))
+                amount = _scaled_amount(whole, m.group(2))
+                # Drop a repeated unit, but only this sign's own.
+                extra = m.group(4) or ""
+                if extra.strip().lower().startswith(one):
+                    extra = ""
+                return f"{amount} {m.group(3)} {many}{extra}"
+            spoken = f"{num2words(whole, lang='en')} {one if whole == 1 else many}"
             # "$0.50" is "fifty cents" and "$5.00" is "five dollars": the
             # zero part is not spoken ("zero dollars, fifty cents").
             if cents == 0:
                 return spoken
-            if dollars == 0:
-                return f"{num2words(cents, lang='en')} {'cent' if cents == 1 else 'cents'}"
-            amount = float(f"{m.group(1)}.{m.group(2)}")
-            return num2words(amount, lang="en", to="currency", currency="USD")
+            spoken_cents = f"{num2words(cents, lang='en')} {cent if cents == 1 else cents_word}"
+            return spoken_cents if whole == 0 else f"{spoken}, {spoken_cents}"
 
         text = _CURRENCY_RE.sub(lambda m: _safe(m, _currency), text)
 
@@ -874,13 +927,12 @@ def _numbers_to_words(text: str, lang: str, locale: Optional[str] = None) -> str
                 return m.group(0)
             reais = int(raw_whole)
             if m.group(3):
-                cents = int(m.group(2) or 0)
-                amount = float(f"{reais}.{m.group(2)}") if cents else reais
+                amount = _scaled_amount(reais, m.group(2))
                 if m.group(3).lower() == "mil":
                     # "R$ 1 mil" is "mil reais", not "um mil reais".
-                    lead = "" if amount == 1 else f"{num2words(amount, lang='pt')} "
+                    lead = "" if amount == "um" else f"{amount} "
                     return f"{lead}{m.group(3)} reais"
-                return f"{num2words(amount, lang='pt')} {m.group(3)} de reais"
+                return f"{amount} {m.group(3)} de reais"
             if reais == 1:
                 unit = "real"
             elif reais >= 1_000_000 and reais % 1_000_000 == 0:
@@ -939,9 +991,11 @@ def _numbers_to_words(text: str, lang: str, locale: Optional[str] = None) -> str
         text = _PERCENT_RE.sub(lambda m: _safe(m, _percent), text)
 
     if lang in _DECIMAL_LANGS:
+        grouped_decimals = _grouped_spans(text, lang)
+
         def _decimal(m: re.Match) -> str:
             whole, fraction = m.group(1), m.group(2)
-            if _thousands_group(lang, fraction):
+            if _thousands_group(lang, fraction) or _in_span(m, grouped_decimals):
                 return m.group(0)
             return _spoken_decimal(whole, fraction)
 

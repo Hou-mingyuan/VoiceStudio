@@ -574,11 +574,13 @@ async def dub_import_srt(job_id: str, file: UploadFile = File(...),
         raise HTTPException(status_code=404, detail="Job not found")
     revision = segments_revision(job)
     try:
-        raw_bytes = await file.read()
+        raw_bytes = await file.read(_MAX_SUBTITLE_PASTE_CHARS + 1)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Could not read uploaded file: {scrub_text(str(e))}") from e
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded SRT file is empty.")
+    if len(raw_bytes) > _MAX_SUBTITLE_PASTE_CHARS:
+        raise HTTPException(status_code=413, detail="Subtitle file exceeds 2 MB.")
     # Most SRT files are UTF-8, but Windows subtitle tools also save UTF-16
     # (with a BOM) and Windows-1252; decode those instead of finding no cues.
     from services.text_upload import decode_text_upload
@@ -1796,7 +1798,8 @@ async def _reanalyze_speakers(
             if not has_speech:
                 raise RuntimeError("No speakers detected on the existing cues")
             speakers = extract_speaker_clones(audio,source_cues,reference_run,
-                labels_source="audiocpp-sortformer" if native else "pyannote",strict=True)
+                labels_source="audiocpp-sortformer" if native else "pyannote",strict=True,
+                all_cues=segments)
             segment_refs = copy.deepcopy(snapshot.get("segment_clones") or {})
             preserved_bindings = {}
             # Old automatic per-cue clips spanning multiple new speakers cannot

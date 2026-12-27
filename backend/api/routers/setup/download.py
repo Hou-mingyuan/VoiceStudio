@@ -9,6 +9,7 @@ Extracted from the monolithic ``setup.py``.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -26,6 +27,8 @@ from core import prefs
 from core.failure import is_disk_full_error, is_hf_connectivity_error
 from core.path_security import UnsafePath, contained_child, safe_relative_path
 from services.hf_auth import token_for_endpoint
+from services import modelscope_source as _modelscope
+from services.hf_cache_repair import create_cache_pointer as _create_cache_pointer
 from services.hf_revisions import revision_for
 from services.segmented_download import AcceleratorUnavailable, DownloadIntegrityError
 from core.url_safety import UnsafeURLError
@@ -94,7 +97,7 @@ def clear_install_cooldowns() -> None:
 # tqdm class whose update() raises once the flag is set, so an in-flight file
 # stops at its next chunk instead of running to completion. A cancelled
 # install then rolls the cache back (services.hf_cache_rollback).
-_cancelled: set[str] = set()
+_cancelled = _modelscope.cancel_requested
 
 # Bytes the segmented downloader has checkpointed per repo. An attempt that
 # raises this and then loses the network is not counted against the install.
@@ -106,8 +109,9 @@ _unfinished_file: dict[str, str] = {}
 # One worker per repo. Repeated clicks and feature-level recovery can converge
 # on the same install; starting a second snapshot_download against the same HF
 # cache is wasteful and can corrupt the user-visible progress stream.
-_active_installs: set[str] = set()
-_active_installs_lock = threading.Lock()
+# Shared with the download an engine asks for on first use.
+_active_installs = _modelscope.writing
+_active_installs_lock = _modelscope.writing_lock
 _install_tasks: set[asyncio.Task] = set()
 _install_tasks_by_repo: dict[str, asyncio.Task] = {}
 
@@ -260,28 +264,6 @@ def _sleep_unless_cancelled(repo_id: str, seconds: float) -> None:
         time.sleep(min(0.25, remaining))
 
 
-def _create_cache_pointer(blob_path: str, pointer: str) -> None:
-    """Keep the canonical blob while exposing it from the snapshot tree.
-
-    huggingface_hub's ``new_blob=True`` fallback moves the blob into the
-    snapshot when Windows symlinks are unavailable. The next model load then
-    sees a missing blob and downloads the same multi-gigabyte weight again.
-    NTFS hardlinks preserve both cache paths without doubling disk usage; other
-    filesystems fall back to Hugging Face's copy/symlink path.
-    """
-    from huggingface_hub.file_download import _create_symlink
-
-    if os.name == "nt":
-        try:
-            os.link(blob_path, pointer)
-            return
-        except FileExistsError:
-            return
-        except OSError:
-            pass
-    _create_symlink(blob_path, pointer, new_blob=False)
-
-
 # Hub etags name blob files: a git blob SHA-1 or an LFS SHA-256, nothing else.
 _ETAG_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 _COMMIT_RE = re.compile(r"[0-9a-f]{40}")
@@ -420,7 +402,9 @@ def _segmented_snapshot(repo_id: str, *, endpoint: "str | None", revision: str) 
                 # snapshot_download and downloads the whole model anyway.
                 raise _InstallCancelled() from exc
             _unfinished_file.pop(repo_id, None)
-        if not os.path.lexists(pointer):
+        if not os.path.exists(pointer):
+            if os.path.lexists(pointer):
+                os.remove(pointer)  # a link to nowhere, left by an earlier install
             _create_cache_pointer(blob_path, pointer)
 
     # refs/main → commit so scan_cache_dir maps the revision correctly.
@@ -442,6 +426,32 @@ def _segmented_snapshot(repo_id: str, *, endpoint: "str | None", revision: str) 
             "Downloaded model revision could not be finalized. Retry the install."
         ) from exc
     return snap_dir
+
+
+def _hub_blobs_dir(repo_id: str) -> str:
+    from huggingface_hub import constants as _C
+    from huggingface_hub.file_download import repo_folder_name
+
+    return os.path.join(_C.HF_HUB_CACHE, repo_folder_name(repo_id=repo_id, repo_type="model"), "blobs")
+
+
+def _modelscope_snapshot(repo_id: str, revision: str, files: list, *, cancel_id: str,
+                         on_bytes, on_resume) -> str:
+    """The same cache folder a Hugging Face download makes, filled from ModelScope.
+
+    Blob names come from the committed file list, so finished files and ranges
+    the segmented downloader left there are used. (Its partial files are gone
+    once the plain Hugging Face downloader took over from it.)
+    """
+    from services import modelscope_source
+    from services.segmented_download import DownloadCancelled
+
+    try:
+        return modelscope_source.fill_snapshot(
+            repo_id, revision, files,
+            cancelled=lambda: _repo_cancelled(cancel_id), on_bytes=on_bytes, on_resume=on_resume)
+    except DownloadCancelled as exc:
+        raise _InstallCancelled() from exc
 
 
 def _discard_segmented_leftovers(repo_id: str) -> None:
@@ -861,6 +871,7 @@ async def install_model(req: InstallModelRequest):
                 _preflight_kwargs["token"] = _hub_token
             _summary = None
             _main_plan = None  # file list of this repo's revision; None = preflight failed
+            _preflight_error: "Exception | None" = None
             _dependency_plans: dict = {}
             try:
                 _main_plan = list(snapshot_download(**_preflight_kwargs))  # nosec B615 -- immutable revision_for pin
@@ -933,6 +944,7 @@ async def install_model(req: InstallModelRequest):
                 # No preflight (older/gated repo, mirror without dry-run, etc.):
                 # fall back to today's fill-in-as-files-appear behaviour.
                 logger.info("model install %s: preflight unavailable (%s)", req.repo_id, _pf_err)
+                _preflight_error = _pf_err
                 download_aggregator.start(req.repo_id, target=target or "local")
                 hf_progress.emit({
                     "repo_id": req.repo_id,
@@ -961,10 +973,82 @@ async def install_model(req: InstallModelRequest):
             _max_attempts = 5
             _attempt = 0
             _segmented_disabled = False
+            # Automatic mode only: the other Hugging Face address, then ModelScope.
+            from services import endpoint_race, modelscope_source
+            _tried_hosts: set = set()
+            _hub_error: "Exception | None" = None
+            _modelscope_files: list = []
+            _asked_hub = False
+
+            def _use_endpoint(endpoint) -> None:
+                nonlocal _endpoint, _hub_token
+                _endpoint = endpoint
+                if _endpoint:
+                    dl_kwargs["endpoint"] = _endpoint
+                else:
+                    dl_kwargs.pop("endpoint", None)
+                _hub_token = token_for_endpoint(_endpoint, _bearer)
+                if _hub_token is None:
+                    dl_kwargs.pop("token", None)
+                else:
+                    dl_kwargs["token"] = _hub_token
+
+            def _modelscope_plan() -> list:
+                if model_spec.get("dependencies"):
+                    return []
+                return modelscope_source.files_for(hub_repo, dl_kwargs["revision"], allow_patterns)
+
+            def _hub_is_blocked() -> bool:
+                """Neither Hugging Face address answers, so more tries there only
+                cost minutes. Asked once, and only where ModelScope can help."""
+                nonlocal _asked_hub
+                if _asked_hub or _gated or not modelscope_source.allowed() or not _modelscope_plan():
+                    return False
+                _asked_hub = True
+                if not modelscope_source.hub_blocked():
+                    return False
+                _tried_hosts.update(modelscope_source.HUB_HOSTS)
+                return True
+
+            def _next_source(error: Exception) -> bool:
+                """After the last try: switch to a source not used yet, if any."""
+                nonlocal _hub_error, _modelscope_files, _attempt, _segmented_disabled
+                if _modelscope_files or isinstance(error, (DownloadIntegrityError, UnsafeURLError)):
+                    return False
+                if _hub_error is None:
+                    if not _is_retryable_download_error(error) or _gated or not modelscope_source.allowed():
+                        return False
+                    _hub_error = error
+                for host in modelscope_source.HUB_HOSTS:
+                    if host not in _tried_hosts:
+                        logger.info("model install %s: trying %s", req.repo_id, host)
+                        # Named even when official: the process default may be the mirror.
+                        _use_endpoint(host)
+                        _attempt, _segmented_disabled = _max_attempts - 2, False
+                        return True
+                files = _modelscope_plan()
+                if not files:
+                    return False
+                blobs = _hub_blobs_dir(hub_repo)
+                if disk_space_error(modelscope_source.bytes_to_fetch(files, blobs)):
+                    raise OSError(errno.ENOSPC, "No space left on device for this model") from error
+                logger.info("model install %s: Hugging Face and its mirror failed; trying ModelScope", req.repo_id)
+                _modelscope_files = files
+                # Kept ranges are credited when a file resumes, so they count here.
+                missing = [f for f in files if not os.path.exists(os.path.join(blobs, f.etag))]
+                download_aggregator.start(
+                    req.repo_id, target=target or "local",
+                    total_bytes=sum(f.size for f in missing), files_total=len(missing))
+                return True
+
+            if (_preflight_error is not None and _is_retryable_download_error(_preflight_error)
+                    and _hub_is_blocked()):
+                _next_source(_preflight_error)
             while True:
                 if req.repo_id in _cancelled:
                     raise _InstallCancelled()
                 _attempt += 1
+                _tried_hosts.add((_endpoint or endpoint_race.CANONICAL_ENDPOINT).rstrip("/"))
                 _resumable = False  # interrupted after keeping new bytes
                 try:
                     # Segmented accelerator (FDL-09, default ON): parallel
@@ -975,7 +1059,13 @@ async def install_model(req: InstallModelRequest):
                     # compromise a correct install (see _segmented_retry_plan).
                     _snapshot_path = None
                     _handed_over = False
-                    if (
+                    if _modelscope_files:
+                        # Progress and cancel use the catalogue id, the folder the Hub id.
+                        _snapshot_path = _modelscope_snapshot(
+                            hub_repo, dl_kwargs["revision"], _modelscope_files, cancel_id=req.repo_id,
+                            on_bytes=lambda p, n: download_aggregator.add_bytes(req.repo_id, p, n),
+                            on_resume=lambda p, n: download_aggregator.reset_bytes(req.repo_id, p, n))
+                    elif (
                         not _segmented_disabled
                         and not allow_patterns
                         # Whole-repo entries only: its progress and cancel keys
@@ -1033,7 +1123,9 @@ async def install_model(req: InstallModelRequest):
                     # (e.g. after a metadata timeout), so verify before clearing.
                     if settle_install_pending(
                         hub_repo, dl_kwargs["revision"], _pending_cache,
-                        expected_files=expected_files_from_plan(_main_plan),
+                        expected_files=(
+                            [(f.path, f.size) for f in _modelscope_files]
+                            or expected_files_from_plan(_main_plan)),
                         fetch_kwargs=dl_kwargs, model=model_spec,
                     ) == "incomplete":
                         raise OSError(f"{req.repo_id}: download returned an incomplete snapshot")
@@ -1093,8 +1185,20 @@ async def install_model(req: InstallModelRequest):
                     if not _resumable and (
                         _attempt >= _max_attempts
                         or not _is_retryable_download_error(net_err)
+                        or _modelscope_files
+                        or _hub_is_blocked()
                     ):
-                        raise
+                        if is_disk_full_error(net_err):
+                            raise
+                        if not _next_source(net_err):
+                            # Hugging Face's own error is the one to act on, unless a
+                            # Hugging Face address sent something that must not be used.
+                            if _hub_error is not None and _hub_error is not net_err and (
+                                    _modelscope_files
+                                    or not isinstance(net_err, (DownloadIntegrityError, UnsafeURLError))):
+                                logger.info("model install %s: last source failed (%s)", req.repo_id, net_err)
+                                raise _hub_error from net_err
+                            raise
                     _backoff = 2 if _resumable else min(30, 2 ** _attempt)
                     logger.info(
                         "model install %s: attempt %d/%d failed (%s); retry in %ds",
@@ -1106,18 +1210,8 @@ async def install_model(req: InstallModelRequest):
                     # retries on it — so a mid-download endpoint outage heals
                     # instead of burning every retry on a dead host. Explicit
                     # user endpoints are never switched.
-                    from services import endpoint_race
-                    if endpoint_race.reselect_after_failure(req.repo_id, str(net_err)):
-                        _endpoint = _download_endpoint(gated=_gated)
-                        if _endpoint:
-                            dl_kwargs["endpoint"] = _endpoint
-                        else:
-                            dl_kwargs.pop("endpoint", None)
-                        _hub_token = token_for_endpoint(_endpoint, _bearer)
-                        if _hub_token is None:
-                            dl_kwargs.pop("token", None)
-                        else:
-                            dl_kwargs["token"] = _hub_token
+                    if _hub_error is None and endpoint_race.reselect_after_failure(req.repo_id, str(net_err)):
+                        _use_endpoint(_download_endpoint(gated=_gated))
                         logger.info(
                             "model install %s: endpoint failover — retrying on %s",
                             req.repo_id, _endpoint or "https://huggingface.co",

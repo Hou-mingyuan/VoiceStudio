@@ -77,6 +77,7 @@ class Supertonic3Backend(SubprocessBackend):
     gated behind a license-acceptance boolean (TTS-05).
     """
 
+    asks_hub_when_loading = True
     id = "supertonic3"
     display_name = "Supertonic-3 (31 langs, CPU ONNX, 7 preset voices, OpenRAIL-M)"
     supports_voice_design = False  # preset voices only
@@ -193,6 +194,12 @@ class Supertonic3Backend(SubprocessBackend):
         ``extra_env``, this property is the surface to extend.
         """
         return {"SUPERTONIC3_REVISION": st3_constants.PINNED_REVISION_SHA}
+
+    def first_use_models(self):
+        pinned = st3_constants.PINNED_REVISION_SHA
+        if (os.environ.get("SUPERTONIC3_REVISION") or pinned) != pinned:
+            return []
+        return [(st3_constants.MODEL_REPO_ID, pinned)]
 
     # ── generate ───────────────────────────────────────────────────────
 

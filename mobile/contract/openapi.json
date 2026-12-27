@@ -2801,7 +2801,6 @@
    "DialogueInput": {
     "properties": {
      "text": {
-      "minLength": 1,
       "title": "Text",
       "type": "string"
      },
@@ -5951,7 +5950,7 @@
        }
       ],
       "default": "default",
-      "description": "Voice to use. For VoiceStudio: pass a voice profile ID, a voice profile name (case-insensitive; an ID wins, and a name shared by several profiles is a 409 listing their IDs), 'default', or a KittenTTS preset name (also accepted as OpenAI's {\"id\": ...} object). OpenAI voice names (alloy, ash, ballad, coral, echo, fable, nova, onyx, sage, shimmer, verse, marin, cedar) are accepted and mapped to the engine default.",
+      "description": "Voice to use. For VoiceStudio: pass a voice profile ID, a voice profile name (case-insensitive; an ID wins, and a name shared by several profiles is a 409 listing their IDs), 'default', or one of the engine's own voice names (also accepted as OpenAI's {\"id\": ...} object). Any other name is a 400. OpenAI voice names (alloy, ash, ballad, coral, echo, fable, nova, onyx, sage, shimmer, verse, marin, cedar) are accepted and mapped to the engine default.",
       "title": "Voice"
      }
     },
@@ -6541,7 +6540,6 @@
       "title": "Seed"
      },
      "text": {
-      "minLength": 1,
       "title": "Text",
       "type": "string"
      },
@@ -18153,7 +18151,7 @@
   },
   "/elevenlabs/v1/text-to-speech/{voice_id}/stream/with-timestamps": {
    "post": {
-    "description": "The same result as one newline-delimited JSON chunk.",
+    "description": "The same result as newline-delimited JSON, a piece of it per line.",
     "operationId": "text_to_speech_stream_with_timestamps_elevenlabs_v1_text_to_speech__voice_id__stream_with_timestamps_post",
     "parameters": [
      {
@@ -18839,6 +18837,23 @@
     "summary": "Install Audiocpp Runtime"
    }
   },
+  "/engines/audiocpp/runtime/install/cancel": {
+   "post": {
+    "description": "Stop a running install. Returns ``{status: \"cancelling\"|\"not_running\"}``;\nthe status route shows ``cancelled`` once it has stopped.",
+    "operationId": "cancel_audiocpp_runtime_install_engines_audiocpp_runtime_install_cancel_post",
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      },
+      "description": "Successful Response"
+     }
+    },
+    "summary": "Cancel Audiocpp Runtime Install"
+   }
+  },
   "/engines/audiocpp/runtime/install/status": {
    "get": {
     "operationId": "audiocpp_runtime_install_status_engines_audiocpp_runtime_install_status_get",
@@ -19249,9 +19264,47 @@
     "summary": "Install Sidecar Engine"
    }
   },
+  "/engines/sidecar/{engine_id}/install/cancel": {
+   "post": {
+    "description": "Stop a running install. Returns ``{status: \"cancelling\"|\"not_running\"}``;\nthe status route shows ``cancelled`` once it has stopped. Finished\ndownloads are kept for the next install.",
+    "operationId": "cancel_sidecar_install_engines_sidecar__engine_id__install_cancel_post",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "engine_id",
+      "required": true,
+      "schema": {
+       "title": "Engine Id",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {}
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Cancel Sidecar Install"
+   }
+  },
   "/engines/sidecar/{engine_id}/install/status": {
    "get": {
-    "description": "Step-by-step status of the sidecar install job (poll while running).\n\nShape: ``{engine_id, installed, repair_available, managed, install_dir, job}`` where job is\nnull before the first run, else ``{state, steps[], log[], error,\nremediation, weights_progress, started_at, finished_at}``.",
+    "description": "Step-by-step status of the sidecar install job (poll while running).\n\nShape: ``{engine_id, installed, repair_available, managed, install_dir, job}`` where job is\nnull before the first run, else ``{state, cancelling, steps[], log[], error,\nremediation, weights_progress, started_at, finished_at}``.",
     "operationId": "sidecar_install_status_engines_sidecar__engine_id__install_status_get",
     "parameters": [
      {

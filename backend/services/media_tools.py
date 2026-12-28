@@ -54,8 +54,6 @@ underneath was never touched.
 """
 from __future__ import annotations
 
-import hashlib
-import http.client
 import logging
 import os
 import re
@@ -64,7 +62,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from collections.abc import Callable
 import zipfile
 
@@ -301,8 +298,9 @@ def _do_acquire() -> None:
     target = bundled_dir()
     os.makedirs(os.path.dirname(target), exist_ok=True)
 
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(target)) as tmp:
-        zip_path = os.path.join(tmp, "bundle.zip")
+    with pinned_download.unfinished_file(os.path.dirname(target), sha, size, ".zip") as archive, \
+            tempfile.TemporaryDirectory(dir=os.path.dirname(target)) as tmp:
+        zip_path = str(archive)
         pinned_download.download(url, zip_path, sha, size, _progress("acquire"),
                                  mirrors=pinned_download.github_mirrors(url))
 

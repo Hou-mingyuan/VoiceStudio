@@ -483,6 +483,54 @@ it.each([
   },
 );
 
+it('says in the app language that an earlier engine is still running (#5087)', () => {
+  backendStatus.message = 'An earlier VoiceStudio engine is still running and is using C:\\data.';
+
+  renderGate('crashed');
+
+  expect(screen.getByText(i18n.t('backend.setup_files_locked'))).toBeInTheDocument();
+  // The folder stays available for a report.
+  openPanel('setup.more_fixes');
+  expect(screen.getByLabelText(i18n.t('backend.log_label'))).toHaveTextContent('C:\\data');
+});
+
+it.each([
+  [
+    'The engine could not start because the disk is full: [Errno 28] No space left on device',
+    'backend.data_disk_full',
+  ],
+  [
+    "The engine could not start because the disk of another folder is full: [Errno 28] No space left on device: '/mnt/models/hub'",
+    'tts_errors.disk_full',
+  ],
+  [
+    "The engine could not start because it cannot write to its data folder: [Errno 13] Permission denied: '~/OmniVoice/voices'",
+    'backend.setup_access',
+  ],
+  [
+    'The engine could not start because its database is damaged: file is not a database',
+    'backend.database_damaged',
+  ],
+])('explains a data folder problem in the app language: %s', (message, key) => {
+  backendStatus.message = message;
+  backendStatus.runtimePath = 'C:\\VoiceStudio\\runtime';
+
+  renderGate('crashed');
+
+  const text = i18n.t(key, {
+    retry: i18n.t('backend.retry'),
+    guide: i18n.t('backend.fix_docs'),
+  });
+  expect(text).not.toContain('{{');
+  expect(screen.getByText(text)).toBeInTheDocument();
+  expect(screen.getByRole('link', { name: i18n.t('backend.fix_docs') })).toBeInTheDocument();
+  // Moving the engine folder would not help, so Retry is the action.
+  expect(screen.queryByTestId('backend-cause')).not.toBeInTheDocument();
+  expect(screen.getByRole('button', { name: i18n.t('backend.retry') })).toBeInTheDocument();
+  openPanel('setup.more_fixes');
+  expect(screen.getByLabelText(i18n.t('backend.log_label'))).toHaveTextContent(message);
+});
+
 it('shows no advice for a failure it cannot classify', () => {
   backendStatus.message = 'Backend exited unexpectedly (exit code 1).';
 
@@ -935,7 +983,7 @@ it('labels the binary disk preflight units as GiB and a minimum rather than a do
   backendStatus.runtimeFreeGib = 6;
   renderGate('setup_required');
   expect(screen.getByTestId('setup-free-space')).toHaveTextContent(
-    '6 GiB free on this drive; at least 5 GiB needed for the runtime',
+    '6 GB free on this drive; at least 5 GB needed for the runtime',
   );
 });
 
@@ -1474,6 +1522,16 @@ it('offers independent diagnostic consent before setup and keeps the choice thro
     fireEvent.click(toggle);
     await waitFor(() => expect(setConsent).toHaveBeenCalledWith(false));
     await waitFor(() => expect(toggle).not.toBeChecked());
+    // Answered: the installing screen does not bring the question back.
+    backendStatus.stage = 'installing';
+    view.rerender(
+      <BackendGate>
+        <div>workspace</div>
+      </BackendGate>,
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('switch', { name: i18n.t('diagnostics.title') })).toBeNull(),
+    );
   } finally {
     localStorage.removeItem('voicestudio.setup.analytics-consent.v1');
   }
